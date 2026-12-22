@@ -12,8 +12,9 @@ stopped save stands for a crash at that point.
 use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.io.dir_ops.{dir_list, dir_remove_all}
 use std.nogc_sync_mut.io_runtime.{dir_exists, file_delete, file_size, file_write_bytes}
+use src.media.core.caption.{Caption}
 use src.media.core.edit.{MediaEdit}
-use src.media.core.project.{MediaProject}
+use src.media.core.project.{CurveKey, MediaProject}
 use src.media.protocol.service.{MediaService, sample_pixel, observe}
 use src.media.protocol.json_out.{json_write}
 use src.media.store.project_store.{ProjectStore, SaveStop}
@@ -30,6 +31,11 @@ fn state_of(p: MediaProject) -> text:
     var words = ""
     for l in p.canvas.layers:
         words = words + "{l.layer_id}:{l.name}:{l.opacity}:{l.visible}:{l.pixels}:{l.mask};"
+    for c in p.captions:
+        words = words + "{c.id}:{c.source}:{c.lang}:{c.from_frame}:{c.to_frame}:{c.words};"
+    for c in p.curves:
+        for k in c.keys:
+            words = words + "{k.frame}:{k.value}:{k.hold};"
     "{p.revision} " + json_write(observe(p, 143).unwrap()) + words
 
 val TRIANGLE = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\n"
@@ -47,9 +53,12 @@ describe "reopening a saved project":
         val groups = [
             [MediaEdit.LayerAdd(id: "L-new"), MediaEdit.LayerOpacity(id: "L-new", value: 0.25)],
             [MediaEdit.LayerMask(id: "L-title", rect: PixelRect(x: 0, y: 0, width: 2, height: 4), coverage: 7)],
-            [MediaEdit.AnimationKey(id: "L-new", property: "opacity", frame: 9, value: 0.1)],
+            [MediaEdit.AnimationKey(id: "L-new", property: "opacity", key: CurveKey(frame: 9, value: 0.1, hold: false))],
             [MediaEdit.ClipSplit(id: "V1-cam", frame: 100, right_id: "V-right"), MediaEdit.AudioGain(id: "A-music", db: -3.5)],
             [MediaEdit.LayerPixels(id: "L-new", words: [4278190335, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])],
+            [MediaEdit.AnimationKey(id: "L-new", property: "opacity", key: CurveKey(frame: 1, value: 0.9, hold: true))],
+            [MediaEdit.CaptionAdd(caption: Caption(id: "T-ko", source: "cam.y4m", lang: "ko", from_frame: 0, to_frame: 9, words: "안녕\nhi \"you\""))],
+            [MediaEdit.CaptionText(id: "T-ko", words: "다시")],
             [MediaEdit.MeshAdd(id: "M-tri", obj: TRIANGLE)], [MediaEdit.MeshAddFace(id: "M-tri", a: 0, b: 1, c: 3)]]
         for edits in groups:
             service.session.perform(edits).unwrap()

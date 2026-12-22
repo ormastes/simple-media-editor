@@ -31,6 +31,9 @@ impl Record:
             case Some(v): Ok(v)
             case None: Err(corrupt("record field '{key}' is missing"))
 
+    fn has(key: text) -> bool:
+        self._field(key).is_ok()
+
     fn i(key: text) -> Result<i64, MediaError>:
         val v = self._field(key)?
         match v:

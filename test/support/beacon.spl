@@ -33,7 +33,7 @@ pub fn beacon_project() -> MediaProject:
         var keys: [CurveKey] = []
         for k in json_value_items(json_value_field(curves, id)):
             val pair = json_value_items(k)
-            keys.push(CurveKey(frame: _i(pair[0]), value: json_value_as_number(pair[1]) ?? -1.0))
+            keys.push(CurveKey(frame: _i(pair[0]), value: json_value_as_number(pair[1]) ?? -1.0, hold: false))
         p.curves.push(Curve(id: id, property: "yaw_deg", keys: keys))
     val clips = json_value_field(j, "clips")
     for id in json_value_keys(clips):

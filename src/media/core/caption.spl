@@ -1,0 +1,112 @@
+# Captions: words tied to a span of a source file.
+#
+# A caption is stored in source frames. Each clip that shows this part of the
+# source shows the caption, so moving, trimming or cutting a clip moves its
+# captions without a change to them.
+
+use std.common.media.timeline.{Clip, Timeline}
+
+pub struct Caption:
+    id: text
+    # Media path as clips name it
+    source: text
+    # Language tag, for example "ko" or "en-US"
+    lang: text
+    from_frame: i64
+    to_frame: i64
+    words: text
+
+# One caption as the audience sees it, in program frames
+pub struct CaptionSpan:
+    caption_id: text
+    clip_id: text
+    lang: text
+    start: i64
+    end: i64
+    # Source frame shown at `start`; joins spans across a plain split
+    source_at: i64
+    words: text
+
+pub val MAX_CAPTION_BYTES: i64 = 2000
+
+pub fn caption_words_error(words: text) -> text:
+    """Empty when the words can be stored and exported, else the reason."""
+    if words.trim() == "" or words.byte_len() > MAX_CAPTION_BYTES:
+        return "text must hold 1 to {MAX_CAPTION_BYTES} bytes"
+    # A blank line ends a cue in subtitle files
+    for line in words.split("\n"):
+        if line.trim() == "":
+            return "text must not hold an empty line"
+    var i = 0
+    while i < words.byte_len():
+        val b = words.byte_at(i).to_i64()
+        if (b < 32 and b != 10) or b == 127:
+            return "text must not hold control characters"
+        i = i + 1
+    ""
+
+pub fn valid_lang(s: text) -> bool:
+    """Letters and digits in parts of 1 to 8, joined by '-'; the first part is letters."""
+    var first = true
+    for part in s.split("-"):
+        val n = part.byte_len()
+        if n < 1 or n > 8 or (first and n < 2):
+            return false
+        var i = 0
+        while i < n:
+            val b = part.byte_at(i).to_i64()
+            val letter = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+            if not letter and (first or b < 48 or b > 57):
+                return false
+            i = i + 1
+        first = false
+    true
+
+fn _span(c: Caption, clip: Clip) -> CaptionSpan?:
+    if c.source != clip.source:
+        return None
+    val from = if c.from_frame > clip.source_in: c.from_frame else: clip.source_in
+    val to = if c.to_frame < clip.source_out: c.to_frame else: clip.source_out
+    if from >= to:
+        return None
+    val shift = clip.start - clip.source_in
+    Some(CaptionSpan(caption_id: c.id, clip_id: clip.id, lang: c.lang, start: from + shift, end: to + shift, source_at: from, words: c.words))
+
+fn _joined(a: CaptionSpan, b: CaptionSpan) -> bool:
+    a.caption_id == b.caption_id and a.end == b.start and a.source_at + a.end - a.start == b.source_at
+
+pub fn caption_spans(captions: [Caption], timeline: Timeline) -> [CaptionSpan]:
+    """Every caption as shown, by start frame. A clip that was only split shows one span."""
+    var out: [CaptionSpan] = []
+    for c in captions:
+        for t in timeline.tracks:
+            var row: [CaptionSpan] = []
+            for clip in t.clips:
+                if val Some(s) = _span(c, clip):
+                    val n = row.len()
+                    if n > 0 and _joined(row[n - 1], s):
+                        val a = row[n - 1]
+                        row[n - 1] = CaptionSpan(caption_id: a.caption_id, clip_id: a.clip_id, lang: a.lang, start: a.start, end: s.end, source_at: a.source_at, words: a.words)
+                    else:
+                        row.push(s)
+            for s in row:
+                out.push(s)
+    _by_start(out)
+
+fn _by_start(spans: [CaptionSpan]) -> [CaptionSpan]:
+    var out: [CaptionSpan] = []
+    for s in spans:
+        var at = out.len()
+        while at > 0 and out[at - 1].start > s.start:
+            at = at - 1
+        var next: [CaptionSpan] = []
+        var i = 0
+        while i < out.len():
+            if i == at:
+                next.push(s)
+            next.push(out[i])
+            i = i + 1
+        if at == out.len():
+            next.push(s)
+        out = next
+    out

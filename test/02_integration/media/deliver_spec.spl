@@ -26,7 +26,7 @@ use std.common.engine.math3d.{Vec3}
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use src.media.core.error.{MediaError}
 use src.media.core.edit.{MediaEdit}
-use src.media.core.project.{MediaProject, ProjectSettings, project_new}
+use src.media.core.project.{CurveKey, MediaProject, ProjectSettings, project_new}
 use src.media.core.session.{MediaSession}
 use src.media.export.deliver.{export_png, export_video, export_audio, export_obj}
 use src.media.export.frame.{FrameSource, render_frame}
@@ -108,8 +108,8 @@ describe "a video":
         val dir = fresh("video")
         val s = session(12, 24, 1)
         s.perform([MediaEdit.LayerPixels(id: "L-background", words: filled(4294967295)),
-            MediaEdit.AnimationKey(id: "L-background", property: "opacity", frame: 0, value: 0.0),
-            MediaEdit.AnimationKey(id: "L-background", property: "opacity", frame: 11, value: 1.0)]).unwrap()
+            MediaEdit.AnimationKey(id: "L-background", property: "opacity", key: CurveKey(frame: 0, value: 0.0, hold: false)),
+            MediaEdit.AnimationKey(id: "L-background", property: "opacity", key: CurveKey(frame: 11, value: 1.0, hold: false))]).unwrap()
         expect(export_video(s.project, FrameSource.at(dir), 0, 12, dir + "/ramp.y4m").unwrap()).to_equal(12)
         val v = decode_y4m_bounded(file_read_bytes(dir + "/ramp.y4m"), ResourceBudget.default_budget()).unwrap()
         expect(v.frames.len()).to_equal(12)

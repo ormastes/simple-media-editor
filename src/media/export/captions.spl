@@ -1,0 +1,54 @@
+# Subtitle files: SubRip (.srt) and WebVTT (.vtt).
+
+use src.media.core.caption.{CaptionSpan, caption_spans}
+use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+use src.media.core.project.{MediaProject}
+use src.media.export.output_file.{write_new_file}
+
+fn _pad(n: i64, width: i64) -> text:
+    var s = "{n}"
+    while s.byte_len() < width:
+        s = "0" + s
+    s
+
+pub fn cue_time(frame: i64, fps_num: i64, fps_den: i64, mark: text) -> text:
+    """Start of a frame as HH:MM:SS and milliseconds, rounded to the nearest."""
+    val ms = (frame * 1000 * fps_den * 2 + fps_num) / (fps_num * 2)
+    _pad(ms / 3600000, 2) + ":" + _pad(ms / 60000 % 60, 2) + ":" + _pad(ms / 1000 % 60, 2) + mark + _pad(ms % 1000, 3)
+
+fn _spans(p: MediaProject, lang: text) -> [CaptionSpan]:
+    var out: [CaptionSpan] = []
+    for s in caption_spans(p.captions, p.timeline):
+        if s.lang == lang:
+            out.push(s)
+    out
+
+pub fn srt_text(p: MediaProject, lang: text) -> text:
+    var out = ""
+    var n = 1
+    for s in _spans(p, lang):
+        out = out + "{n}\n" + cue_time(s.start, p.fps_num, p.fps_den, ",") + " --> " + cue_time(s.end, p.fps_num, p.fps_den, ",") + "\n" + s.words + "\n\n"
+        n = n + 1
+    out
+
+pub fn vtt_text(p: MediaProject, lang: text) -> text:
+    var out = "WEBVTT\n\n"
+    for s in _spans(p, lang):
+        val words = s.words.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        out = out + cue_time(s.start, p.fps_num, p.fps_den, ".") + " --> " + cue_time(s.end, p.fps_num, p.fps_den, ".") + "\n" + words + "\n\n"
+    out
+
+pub fn export_captions(p: MediaProject, lang: text, path: text) -> Result<i64, MediaError>:
+    """Write the captions of one language as shown; returns their number."""
+    val count = _spans(p, lang).len()
+    if count == 0:
+        return Err(media_error(MediaErrorKind.UnknownTarget, "no clip shows a caption in '{lang}'"))
+    var content = ""
+    if path.ends_with(".srt"):
+        content = srt_text(p, lang)
+    elif path.ends_with(".vtt"):
+        content = vtt_text(p, lang)
+    else:
+        return Err(media_error(MediaErrorKind.Unsupported, "captions are written as .srt or .vtt"))
+    write_new_file(path, content.bytes())?
+    Ok(count)

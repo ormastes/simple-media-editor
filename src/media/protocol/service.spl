@@ -8,6 +8,7 @@ use std.common.drawing.composite.{flatten_document}
 use std.common.drawing.pixel.{rgba8_unpack}
 use std.common.crypto.sha256.{sha256_text}
 use src.media.contract.{media_workspaces}
+use src.media.core.caption.{caption_spans}
 use src.media.core.error.{MediaError, MediaErrorKind, media_error}
 use src.media.core.project.{MediaProject, curve_sample}
 use src.media.core.session.{MediaSession}
@@ -130,6 +131,10 @@ impl MediaService:
                         match observe(p, frame):
                             case Err(e): Err((e, -1))
                             case Ok(o): Ok([("observed", o)])
+            case Transcript(at):
+                match self._at(at):
+                    case Err(e): Err((e, -1))
+                    case Ok(p): Ok([("captions", _transcript(p))])
             case Sample(at, layer, x, y):
                 match self._at(at):
                     case Err(e): Err((e, -1))
@@ -169,6 +174,13 @@ impl MediaService:
         if revision != p.revision:
             return Err(media_error(MediaErrorKind.StaleRevision, "the project is at revision {p.revision}, not {revision}"))
         Ok(p)
+
+fn _transcript(p: MediaProject) -> JsonValue:
+    var out: [JsonValue] = []
+    for s in caption_spans(p.captions, p.timeline):
+        out.push(json_object([("id", JsonValue.Str(s.caption_id)), ("clip", JsonValue.Str(s.clip_id)), ("lang", JsonValue.Str(s.lang)),
+            ("program", JsonValue.Array([JsonValue.Int(s.start), JsonValue.Int(s.end)])), ("text", JsonValue.Str(s.words))]))
+    JsonValue.Array(out)
 
 fn _describe() -> [(text, JsonValue)]:
     var spaces: [JsonValue] = []

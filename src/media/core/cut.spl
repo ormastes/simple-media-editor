@@ -1,0 +1,94 @@
+# Timeline edits built from the library's basic ones: roll and passage cut.
+#
+# Each is one TimelineEdit, so one undo restores all of it.
+
+use std.common.media.timeline.{Clip, Timeline, TimelineEdit, TimelineError, TimelineOp, timeline_apply, clip_end, edit_split, edit_trim_in, edit_trim_out, edit_ripple_delete}
+use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+
+pub fn timeline_error(e: TimelineError) -> MediaError:
+    val kind = match e.kind():
+        case "DuplicateClip": MediaErrorKind.DuplicateId
+        case "UnknownClip": MediaErrorKind.UnknownTarget
+        case "UnknownTrack": MediaErrorKind.UnknownTarget
+        case "StaleHistory": MediaErrorKind.StaleRevision
+        case _: MediaErrorKind.Range
+    media_error(kind, e.message())
+
+pub fn timeline_clip(tl: Timeline, id: text) -> Result<Clip, MediaError>:
+    for t in tl.tracks:
+        for c in t.clips:
+            if c.id == id:
+                return Ok(c)
+    Err(media_error(MediaErrorKind.UnknownTarget, "no clip '{id}' in this project"))
+
+fn _track_of(tl: Timeline, id: text) -> i64:
+    var n: i64 = 0
+    for t in tl.tracks:
+        for c in t.clips:
+            if c.id == id:
+                return n
+        n = n + 1
+    -1
+
+# Edits made one after another, collected into one
+class _Chain:
+    name: text
+    now: Timeline
+    ops: [TimelineOp]
+
+    me add(r: Result<TimelineEdit, TimelineError>) -> Result<bool, MediaError>:
+        match r:
+            case Err(e): Err(timeline_error(e))
+            case Ok(edit):
+                match timeline_apply(self.now, edit):
+                    case Err(e): Err(timeline_error(e))
+                    case Ok(next):
+                        self.now = next
+                        self.ops = self.ops + edit.ops
+                        Ok(true)
+
+    fn edit() -> TimelineEdit:
+        TimelineEdit(name: self.name, ops: self.ops)
+
+pub fn roll_edit(tl: Timeline, left_id: text, right_id: text, frame: i64) -> Result<TimelineEdit, MediaError>:
+    """Move the cut between two touching clips to `frame`; nothing else moves."""
+    val left = timeline_clip(tl, left_id)?
+    val right = timeline_clip(tl, right_id)?
+    if _track_of(tl, left_id) != _track_of(tl, right_id) or clip_end(left) != right.start:
+        return Err(media_error(MediaErrorKind.Range, "'{left_id}' and '{right_id}' do not touch"))
+    val shift = frame - right.start
+    if frame <= left.start or frame >= clip_end(right) or right.source_in + shift < 0 or left.source_out + shift > left.source_duration:
+        return Err(media_error(MediaErrorKind.Range, "the media has no frames to roll the cut to {frame}"))
+    val chain = _Chain(name: "roll", now: tl, ops: [])
+    # Shorten one side first: clips may not overlap in between
+    if shift > 0:
+        chain.add(edit_trim_in(chain.now, right_id, right.source_in + shift))?
+        chain.add(edit_trim_out(chain.now, left_id, left.source_out + shift))?
+    elif shift < 0:
+        chain.add(edit_trim_out(chain.now, left_id, left.source_out + shift))?
+        chain.add(edit_trim_in(chain.now, right_id, right.source_in + shift))?
+    Ok(chain.edit())
+
+pub fn cut_passage(tl: Timeline, id: text, from: i64, to: i64, right_id: text) -> Result<TimelineEdit, MediaError>:
+    """Remove source frames [from, to) from one clip and close the gap on its track.
+
+    The part after the cut is named right_id; the part before it keeps its name.
+    Other clips of the same source are not cut."""
+    val clip = timeline_clip(tl, id)?
+    if from >= to or from < clip.source_in or to > clip.source_out:
+        return Err(media_error(MediaErrorKind.Range, "'{id}' shows source frames {clip.source_in} to {clip.source_out}, not {from} to {to}"))
+    if right_id == id or timeline_clip(tl, right_id).is_ok():
+        return Err(media_error(MediaErrorKind.DuplicateId, "clip '{right_id}' exists"))
+    val shift = clip.start - clip.source_in
+    val chain = _Chain(name: "cut passage", now: tl, ops: [])
+    var passage = id
+    if to < clip.source_out:
+        chain.add(edit_split(chain.now, id, to + shift, right_id))?
+    if from > clip.source_in:
+        # Needs a name for one moment; it does not survive this edit
+        passage = right_id + ".cut"
+        if timeline_clip(tl, passage).is_ok():
+            return Err(media_error(MediaErrorKind.DuplicateId, "clip '{passage}' exists"))
+        chain.add(edit_split(chain.now, id, from + shift, passage))?
+    chain.add(edit_ripple_delete(chain.now, passage))?
+    Ok(chain.edit())

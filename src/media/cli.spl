@@ -6,6 +6,7 @@ use std.nogc_sync_mut.sffi.diag.{stdin_read_line, stdout_flush}
 use src.media.core.edit.{MediaEdit}
 use src.media.core.error.{MediaError, MediaErrorKind, io_error, media_error}
 use src.media.core.project.{ProjectSettings, project_new}
+use src.media.export.captions.{export_captions}
 use src.media.export.deliver.{export_png, export_video, export_audio, export_obj}
 use src.media.export.frame.{FrameSource}
 use src.media.export.import_image.{image_words}
@@ -26,6 +27,7 @@ pub val USAGE: text = """usage: simple-media-editor COMMAND --project DIR [optio
   export-video  --output FILE [--frame N] [--count N]
   export-audio  --output FILE
   export-obj    --mesh ID --output FILE
+  export-captions --lang TAG --output FILE.srt|FILE.vtt
   gui           [--capture FILE]      open the editor window
 """
 
@@ -84,6 +86,7 @@ fn _allowed(command: text) -> [text]?:
         case "export-video": Some(["project", "output", "frame", "count"])
         case "export-audio": Some(["project", "output"])
         case "export-obj": Some(["project", "mesh", "output"])
+        case "export-captions": Some(["project", "lang", "output"])
         case "gui": Some(["project", "capture"])
         case _: None
 
@@ -165,6 +168,9 @@ fn _on_project(command: text, o: Options, store: ProjectStore, service: MediaSer
     if command == "export-audio":
         val count = export_audio(p, store.dir, output)?
         return Ok("Wrote {output}: {count} sample frames")
+    if command == "export-captions":
+        val count = export_captions(p, o.required("lang")?, output)?
+        return Ok("Wrote {output}: {count} captions")
     export_obj(p, o.required("mesh")?, output)?
     Ok("Wrote {output}")
 

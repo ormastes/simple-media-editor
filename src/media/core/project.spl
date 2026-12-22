@@ -7,6 +7,7 @@ use std.common.drawing.document.{DrawingDocument, DrawingLayer}
 use std.common.media.timecode.{frame_to_audio_sample}
 use std.common.media.timeline.{Clip, Timeline, timeline_new}
 use std.nogc_async_mut.engine.component.mesh.{MeshData}
+use src.media.core.caption.{Caption}
 use src.media.core.error.{MediaError, MediaErrorKind, media_error}
 
 # A canvas layer under the stable text ID that people and scripts use
@@ -17,6 +18,8 @@ pub struct LayerRef:
 pub struct CurveKey:
     frame: i64
     value: f64
+    # Keep this value until the next key instead of moving toward it
+    hold: bool
 
 pub struct Curve:
     id: text
@@ -47,6 +50,7 @@ pub struct MediaProject:
     timeline: Timeline
     audio: [AudioTrack]
     meshes: [MeshAsset]
+    captions: [Caption]
 
 pub struct ProjectSettings:
     name: text
@@ -75,7 +79,7 @@ pub fn project_new(s: ProjectSettings) -> Result<MediaProject, MediaError>:
                 sample_rate: s.sample_rate, duration_frames: s.duration_frames,
                 canvas: DrawingDocument.create(s.width.to_i32(), s.height.to_i32()),
                 layers: [LayerRef(id: "L-background", layer_id: 0)],
-                locked: [], curves: [], timeline: timeline, audio: [], meshes: []
+                locked: [], curves: [], timeline: timeline, audio: [], meshes: [], captions: []
             ))
 
 impl MediaProject:
@@ -106,6 +110,12 @@ impl MediaProject:
                 return Some(m.mesh)
         None
 
+    fn caption(id: text) -> Caption?:
+        for c in self.captions:
+            if c.id == id:
+                return Some(c)
+        None
+
     fn clip(id: text) -> Clip?:
         for t in self.timeline.tracks:
             for c in t.clips:
@@ -124,7 +134,7 @@ impl MediaProject:
         frame >= 0 and frame < self.duration_frames
 
 pub fn curve_sample(c: Curve, frame: i64) -> f64:
-    """Linear interpolation between keys; the first and last values hold outside them."""
+    """Linear between keys, or held; the first and last values hold outside them."""
     val n = c.keys.len()
     if n == 0:
         return 0.0
@@ -135,6 +145,8 @@ pub fn curve_sample(c: Curve, frame: i64) -> f64:
         val b = c.keys[i]
         if frame < b.frame:
             val a = c.keys[i - 1]
+            if a.hold:
+                return a.value
             return a.value + (b.value - a.value) * (frame - a.frame).to_f64() / (b.frame - a.frame).to_f64()
         i = i + 1
     c.keys[n - 1].value

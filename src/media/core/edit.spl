@@ -13,6 +13,8 @@ use std.common.engine.math3d.{Vec3}
 use std.nogc_async_mut.engine.component.mesh.{MeshData}
 use std.nogc_async_mut.engine.mesh_authoring.mesh_edit.{MeshEditCommand, mesh_edit_move_vertex, mesh_edit_add_face, mesh_edit_delete_face, mesh_edit_apply, mesh_edit_invert}
 use std.nogc_async_mut.engine.mesh_authoring.mesh_obj.{mesh_from_obj, obj_error_text}
+use src.media.core.caption.{Caption, caption_words_error}
+use src.media.core.cut.{timeline_error, timeline_clip, roll_edit, cut_passage}
 use src.media.core.error.{MediaError, MediaErrorKind, media_error}
 use src.media.core.project.{MediaProject, LayerRef, Curve, CurveKey, AudioTrack, MeshAsset, curve_with_key}
 
@@ -25,13 +27,19 @@ pub enum MediaEdit:
     # Replaces every pixel; words are canvas-sized RGBA (image import)
     LayerPixels(id: text, words: [i64])
     PaintStroke(id: text, spec: StrokeSpec, samples: [StampPoint])
-    AnimationKey(id: text, property: text, frame: i64, value: f64)
+    AnimationKey(id: text, property: text, key: CurveKey)
     ClipInsert(track: i64, clip: Clip)
     ClipSplit(id: text, frame: i64, right_id: text)
     ClipTrimIn(id: text, source_frame: i64)
     ClipTrimOut(id: text, source_frame: i64)
     ClipMove(id: text, track: i64, start: i64)
     ClipRippleDelete(id: text)
+    ClipRoll(left_id: text, right_id: text, frame: i64)
+    # Source frames [from_frame, to_frame) leave one clip
+    TranscriptCut(id: text, from_frame: i64, to_frame: i64, right_id: text)
+    CaptionAdd(caption: Caption)
+    CaptionText(id: text, words: text)
+    CaptionRemove(id: text)
     AudioAdd(id: text, source: text)
     AudioGain(id: text, db: f64)
     MeshAdd(id: text, obj: text)
@@ -45,7 +53,7 @@ pub struct LayerLook:
     visible: bool
     mask: [i64]
 
-# Construct Look, Curves and Audio by position: the native compiler refuses
+# Construct Look, Curves, Audio and Captions by position: the native compiler refuses
 # their named form.
 pub enum MediaDelta:
     Nothing
@@ -56,6 +64,7 @@ pub enum MediaDelta:
     Clips(edit: TimelineEdit)
     Curves(before: [Curve], after: [Curve])
     Audio(before: [AudioTrack], after: [AudioTrack])
+    Captions(before: [Caption], after: [Caption])
     AddMesh(asset: MeshAsset)
     RemoveMesh(asset: MeshAsset)
     Mesh(id: text, command: MeshEditCommand)
@@ -68,15 +77,6 @@ fn _raster_error(e: RasterError) -> MediaError:
         case InvalidStroke(_): MediaErrorKind.Range
         case UnsupportedTool(_): MediaErrorKind.Unsupported
         case BufferSize(_): MediaErrorKind.Corrupt
-    media_error(kind, e.message())
-
-fn _timeline_error(e: TimelineError) -> MediaError:
-    val kind = match e.kind():
-        case "DuplicateClip": MediaErrorKind.DuplicateId
-        case "UnknownClip": MediaErrorKind.UnknownTarget
-        case "UnknownTrack": MediaErrorKind.UnknownTarget
-        case "StaleHistory": MediaErrorKind.StaleRevision
-        case _: MediaErrorKind.Range
     media_error(kind, e.message())
 
 fn _unknown(what: text, id: text) -> MediaError:
@@ -92,13 +92,18 @@ pub fn edit_target(e: MediaEdit) -> text:
         case LayerExposure(id, _): id
         case LayerPixels(id, _): id
         case PaintStroke(id, _, _): id
-        case AnimationKey(id, _, _, _): id
+        case AnimationKey(id, _, _): id
         case ClipInsert(_, clip): clip.id
         case ClipSplit(id, _, _): id
         case ClipTrimIn(id, _): id
         case ClipTrimOut(id, _): id
         case ClipMove(id, _, _): id
         case ClipRippleDelete(id): id
+        case ClipRoll(left, _, _): left
+        case TranscriptCut(id, _, _, _): id
+        case CaptionAdd(c): c.id
+        case CaptionText(id, _): id
+        case CaptionRemove(id): id
         case AudioAdd(id, _): id
         case AudioGain(id, _): id
         case MeshAdd(id, _): id
@@ -116,11 +121,19 @@ fn _look(l: DrawingLayer) -> LayerLook:
 
 fn _clips(p: MediaProject, r: Result<TimelineEdit, TimelineError>) -> Result<MediaDelta, MediaError>:
     match r:
-        case Err(e): Err(_timeline_error(e))
+        case Err(e): Err(timeline_error(e))
         case Ok(edit):
             match timeline_apply(p.timeline, edit):
-                case Err(e): Err(_timeline_error(e))
+                case Err(e): Err(timeline_error(e))
                 case Ok(next):
+                    # A ripple or roll must not move what is locked
+                    for id in p.locked:
+                        if val Some(c) = p.clip(id):
+                            val moved = match timeline_clip(next, id):
+                                case Err(_): true
+                                case Ok(n): n.start != c.start or n.source_in != c.source_in or n.source_out != c.source_out
+                            if moved:
+                                return Err(media_error(MediaErrorKind.Locked, "'{id}' is locked"))
                     for t in next.tracks:
                         for c in t.clips:
                             if c.start + c.source_out - c.source_in > p.duration_frames:
@@ -196,6 +209,18 @@ fn _animate(p: MediaProject, id: text, property: text, key: CurveKey) -> Result<
         after.push(next)
     Ok(MediaDelta.Curves(p.curves, after))
 
+fn _caption_checked(p: MediaProject, c: Caption) -> Result<bool, MediaError>:
+    val problem = caption_words_error(c.words)
+    if problem != "":
+        return Err(media_error(MediaErrorKind.Range, problem))
+    if c.from_frame < 0 or c.from_frame >= c.to_frame:
+        return Err(media_error(MediaErrorKind.Range, "a caption needs from_frame before to_frame"))
+    for t in p.timeline.tracks:
+        for clip in t.clips:
+            if clip.source == c.source and c.to_frame > clip.source_duration:
+                return Err(media_error(MediaErrorKind.Range, "'{c.source}' has only {clip.source_duration} frames"))
+    Ok(true)
+
 pub fn edit_prepare(p: MediaProject, e: MediaEdit) -> Result<MediaDelta, MediaError>:
     """Validate an edit and compute its delta. The project is not changed."""
     val target = edit_target(e)
@@ -228,8 +253,7 @@ pub fn edit_prepare(p: MediaProject, e: MediaEdit) -> Result<MediaDelta, MediaEr
                 case Err(err): Err(_raster_error(err))
                 case Ok(None): Ok(MediaDelta.Nothing)
                 case Ok(Some(patch)): Ok(MediaDelta.Raster(patch: patch))
-        case AnimationKey(id, property, frame, value):
-            _animate(p, id, property, CurveKey(frame: frame, value: value))
+        case AnimationKey(id, property, key): _animate(p, id, property, key)
         case ClipInsert(track, clip): _clips(p, Ok(edit_insert(track, clip)))
         case ClipSplit(id, frame, right_id):
             if p.clip(id).is_some() and p.clip(right_id).is_some():
@@ -239,6 +263,36 @@ pub fn edit_prepare(p: MediaProject, e: MediaEdit) -> Result<MediaDelta, MediaEr
         case ClipTrimOut(id, source_frame): _clips(p, edit_trim_out(p.timeline, id, source_frame))
         case ClipMove(id, track, start): _clips(p, edit_move(p.timeline, id, track, start))
         case ClipRippleDelete(id): _clips(p, edit_ripple_delete(p.timeline, id))
+        case ClipRoll(left, right, frame):
+            val edit = roll_edit(p.timeline, left, right, frame)?
+            _clips(p, Ok(edit))
+        case TranscriptCut(id, from_frame, to_frame, right_id):
+            val edit = cut_passage(p.timeline, id, from_frame, to_frame, right_id)?
+            _clips(p, Ok(edit))
+        case CaptionAdd(caption):
+            if p.caption(caption.id).is_some():
+                return Err(media_error(MediaErrorKind.DuplicateId, "caption '{caption.id}' exists"))
+            _caption_checked(p, caption)?
+            Ok(MediaDelta.Captions(p.captions, p.captions + [caption]))
+        case CaptionText(id, words):
+            match p.caption(id):
+                case None: Err(_unknown("caption", id))
+                case Some(c):
+                    var changed = c
+                    changed.words = words
+                    _caption_checked(p, changed)?
+                    var after: [Caption] = []
+                    for x in p.captions:
+                        after.push(if x.id == id: changed else: x)
+                    Ok(MediaDelta.Captions(p.captions, after))
+        case CaptionRemove(id):
+            if p.caption(id).is_none():
+                return Err(_unknown("caption", id))
+            var after: [Caption] = []
+            for x in p.captions:
+                if x.id != id:
+                    after.push(x)
+            Ok(MediaDelta.Captions(p.captions, after))
         case AudioAdd(id, source):
             if p.audio_track(id).is_some():
                 return Err(media_error(MediaErrorKind.DuplicateId, "audio track '{id}' exists"))
@@ -277,6 +331,7 @@ pub fn delta_invert(d: MediaDelta) -> MediaDelta:
         case Clips(edit): MediaDelta.Clips(edit: edit_invert(edit))
         case Curves(before, after): MediaDelta.Curves(after, before)
         case Audio(before, after): MediaDelta.Audio(after, before)
+        case Captions(before, after): MediaDelta.Captions(after, before)
         case AddMesh(a): MediaDelta.RemoveMesh(asset: a)
         case RemoveMesh(a): MediaDelta.AddMesh(asset: a)
         case Mesh(id, command): MediaDelta.Mesh(id: id, command: mesh_edit_invert(command))
@@ -329,7 +384,7 @@ pub fn delta_apply(p: MediaProject, d: MediaDelta) -> Result<MediaProject, Media
             Ok(_with(p, canvas, refs))
         case Clips(edit):
             match timeline_apply(p.timeline, edit):
-                case Err(e): Err(_timeline_error(e))
+                case Err(e): Err(timeline_error(e))
                 case Ok(timeline):
                     var next = p
                     next.timeline = timeline
@@ -341,6 +396,10 @@ pub fn delta_apply(p: MediaProject, d: MediaDelta) -> Result<MediaProject, Media
         case Audio(_, after):
             var next = p
             next.audio = after
+            Ok(next)
+        case Captions(_, after):
+            var next = p
+            next.captions = after
             Ok(next)
         case AddMesh(a):
             var next = p

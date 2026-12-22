@@ -1,0 +1,148 @@
+"""
+## Purpose and audience
+Captions follow the media they belong to, and cutting a spoken passage changes
+only the clip that was named. Audience: maintainers of the Edit workspace.
+## Operator workflow
+simple test test/01_unit/media/transcript_spec.spl
+## Verification guidance and troubleshooting
+The same source is used twice: V-one shows source frames 0 to 100 at 0, V-two
+shows the same frames at 100. Expected frames are worked out by hand.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.media.timeline.{Clip}
+use src.media.core.caption.{Caption, caption_spans, caption_words_error, valid_lang}
+use src.media.core.edit.{MediaEdit}
+use src.media.core.error.{MediaError}
+use src.media.core.project.{Curve, CurveKey, MediaProject, ProjectSettings, curve_sample, project_new}
+use src.media.core.session.{MediaSession}
+use src.media.export.captions.{cue_time, srt_text, vtt_text}
+
+fn clip(id: text, start: i64, from: i64, to: i64) -> Clip:
+    Clip(id: id, source: "talk.y4m", start: start, source_in: from, source_out: to, source_duration: 120)
+
+fn line(id: text, lang: text, from: i64, to: i64, words: text) -> MediaEdit:
+    MediaEdit.CaptionAdd(caption: Caption(id: id, source: "talk.y4m", lang: lang, from_frame: from, to_frame: to, words: words))
+
+fn talk() -> MediaSession:
+    val s = MediaSession.open(project_new(ProjectSettings(name: "t", width: 2, height: 2, fps_num: 25, fps_den: 1, sample_rate: 48000, duration_frames: 300)).unwrap())
+    s.perform([MediaEdit.ClipInsert(track: 0, clip: clip("V-one", 0, 0, 100)), MediaEdit.ClipInsert(track: 0, clip: clip("V-two", 100, 0, 100)),
+        line("T-hello", "en", 10, 30, "Helo there"), line("T-bye", "en", 60, 80, "Goodbye"), line("T-ko", "ko", 10, 30, "안녕하세요")]).unwrap()
+    s
+
+fn clips_of(p: MediaProject) -> text:
+    var out = ""
+    for c in p.timeline.tracks[0].clips:
+        out = out + "{c.id} {c.start} {c.source_in}-{c.source_out};"
+    out
+
+fn shown(p: MediaProject, lang: text) -> text:
+    var out = ""
+    for s in caption_spans(p.captions, p.timeline):
+        if s.lang == lang:
+            out = out + "{s.caption_id} {s.start}-{s.end};"
+    out
+
+fn refusal(s: MediaSession, e: MediaEdit) -> text:
+    match s.perform([e]):
+        case Err(err): err.code()
+        case Ok(_): "accepted"
+
+describe "captions":
+    it "appear wherever their source is shown":
+        expect(shown(talk().project, "en")).to_equal("T-hello 10-30;T-bye 60-80;T-hello 110-130;T-bye 160-180;")
+
+    it "can be corrected without a change to any clip":
+        val s = talk()
+        val clips = clips_of(s.project)
+        s.perform([MediaEdit.CaptionText(id: "T-hello", words: "Hello there")]).unwrap()
+        expect(clips_of(s.project)).to_equal(clips)
+        expect(s.project.caption("T-hello").unwrap().words).to_equal("Hello there")
+        expect(s.project.caption("T-ko").unwrap().words).to_equal("안녕하세요")
+
+    it "stay whole when a clip is only split":
+        val s = talk()
+        s.perform([MediaEdit.ClipSplit(id: "V-one", frame: 20, right_id: "V-mid")]).unwrap()
+        expect(shown(s.project, "en")).to_equal("T-hello 10-30;T-bye 60-80;T-hello 110-130;T-bye 160-180;")
+
+    it "refuse text that a subtitle file cannot hold, and spans outside the media":
+        val s = talk()
+        expect(refusal(s, MediaEdit.CaptionText(id: "T-hello", words: "a\n\nb"))).to_equal("Range")
+        expect(refusal(s, MediaEdit.CaptionText(id: "T-hello", words: "  "))).to_equal("Range")
+        expect(refusal(s, MediaEdit.CaptionText(id: "T-none", words: "x"))).to_equal("UnknownTarget")
+        expect(refusal(s, line("T-hello", "en", 0, 1, "x"))).to_equal("DuplicateId")
+        expect(refusal(s, line("T-new", "en", 5, 5, "x"))).to_equal("Range")
+        expect(refusal(s, line("T-new", "en", 100, 121, "x"))).to_equal("Range")
+        expect(caption_words_error("one\ntwo")).to_equal("")
+        expect(valid_lang("en-US") and valid_lang("ko") and valid_lang("es-419")).to_equal(true)
+        expect(valid_lang("") or valid_lang("e") or valid_lang("en-") or valid_lang("12")).to_equal(false)
+
+describe "cutting a spoken passage":
+    it "shortens the named occurrence and closes the gap; undo restores everything":
+        val s = talk()
+        val clips = clips_of(s.project)
+        val captions = shown(s.project, "en")
+        val commit = s.perform([MediaEdit.TranscriptCut(id: "V-one", from_frame: 10, to_frame: 30, right_id: "V-rest")]).unwrap()
+        expect(clips_of(s.project)).to_equal("V-one 0 0-10;V-rest 10 30-100;V-two 80 0-100;")
+        expect(shown(s.project, "en")).to_equal("T-bye 40-60;T-hello 90-110;T-bye 140-160;")
+        expect(shown(s.project, "ko")).to_equal("T-ko 90-110;")
+        expect(s.project.captions.len()).to_equal(3)
+        s.undo(s.project.revision, commit).unwrap()
+        expect(clips_of(s.project)).to_equal(clips)
+        expect(shown(s.project, "en")).to_equal(captions)
+
+    it "works at the head, at the tail and for a whole clip":
+        val head = talk()
+        head.perform([MediaEdit.TranscriptCut(id: "V-one", from_frame: 0, to_frame: 30, right_id: "V-rest")]).unwrap()
+        expect(clips_of(head.project)).to_equal("V-rest 0 30-100;V-two 70 0-100;")
+        val tail = talk()
+        tail.perform([MediaEdit.TranscriptCut(id: "V-one", from_frame: 60, to_frame: 100, right_id: "V-rest")]).unwrap()
+        expect(clips_of(tail.project)).to_equal("V-one 0 0-60;V-two 60 0-100;")
+        val whole = talk()
+        whole.perform([MediaEdit.TranscriptCut(id: "V-one", from_frame: 0, to_frame: 100, right_id: "V-rest")]).unwrap()
+        expect(clips_of(whole.project)).to_equal("V-two 0 0-100;")
+
+    it "refuses a passage that the clip does not show, a used name and a locked neighbour":
+        val s = talk()
+        expect(refusal(s, MediaEdit.TranscriptCut(id: "V-one", from_frame: 90, to_frame: 110, right_id: "V-rest"))).to_equal("Range")
+        expect(refusal(s, MediaEdit.TranscriptCut(id: "V-one", from_frame: 10, to_frame: 20, right_id: "V-two"))).to_equal("DuplicateId")
+        s.project.locked = ["V-two"]
+        val clips = clips_of(s.project)
+        expect(refusal(s, MediaEdit.TranscriptCut(id: "V-one", from_frame: 10, to_frame: 20, right_id: "V-rest"))).to_equal("Locked")
+        expect(refusal(s, MediaEdit.ClipRippleDelete(id: "V-one"))).to_equal("Locked")
+        expect(clips_of(s.project)).to_equal(clips)
+
+describe "rolling a cut":
+    it "moves the cut both ways and keeps the program length":
+        val s = talk()
+        s.perform([MediaEdit.ClipTrimIn(id: "V-two", source_frame: 20)]).unwrap()
+        s.perform([MediaEdit.ClipMove(id: "V-two", track: 0, start: 100)]).unwrap()
+        s.perform([MediaEdit.ClipRoll(left_id: "V-one", right_id: "V-two", frame: 110)]).unwrap()
+        expect(clips_of(s.project)).to_equal("V-one 0 0-110;V-two 110 30-100;")
+        s.perform([MediaEdit.ClipRoll(left_id: "V-one", right_id: "V-two", frame: 85)]).unwrap()
+        expect(clips_of(s.project)).to_equal("V-one 0 0-85;V-two 85 5-100;")
+
+    it "refuses to roll past the media or between clips that do not touch":
+        val s = talk()
+        expect(refusal(s, MediaEdit.ClipRoll(left_id: "V-one", right_id: "V-two", frame: 99))).to_equal("Range")
+        expect(refusal(s, MediaEdit.ClipRoll(left_id: "V-one", right_id: "V-two", frame: 121))).to_equal("Range")
+        expect(refusal(s, MediaEdit.ClipRoll(left_id: "V-two", right_id: "V-one", frame: 50))).to_equal("Range")
+
+describe "held keys":
+    it "keep their value until the next key":
+        val c = Curve(id: "L", property: "opacity", keys: [CurveKey(frame: 0, value: 0.25, hold: true), CurveKey(frame: 10, value: 1.0, hold: false), CurveKey(frame: 20, value: 0.0, hold: false)])
+        expect([curve_sample(c, 0), curve_sample(c, 9), curve_sample(c, 10), curve_sample(c, 15)]).to_equal([0.25, 0.25, 1.0, 0.5])
+
+describe "subtitle files":
+    it "list what the audience sees, in order":
+        val s = talk()
+        s.perform([MediaEdit.CaptionText(id: "T-hello", words: "a < b & c")]).unwrap()
+        s.perform([MediaEdit.ClipRippleDelete(id: "V-two")]).unwrap()
+        expect(srt_text(s.project, "en")).to_equal("1\n00:00:00,400 --> 00:00:01,200\na < b & c\n\n2\n00:00:02,400 --> 00:00:03,200\nGoodbye\n\n")
+        expect(vtt_text(s.project, "en")).to_equal("WEBVTT\n\n00:00:00.400 --> 00:00:01.200\na &lt; b &amp; c\n\n00:00:02.400 --> 00:00:03.200\nGoodbye\n\n")
+        expect(srt_text(s.project, "ko")).to_equal("1\n00:00:00,400 --> 00:00:01,200\n안녕하세요\n\n")
+
+    it "time NTSC frames exactly":
+        # 17982 frames at 30000/1001 last 599.9994 s
+        expect(cue_time(17982, 30000, 1001, ",")).to_equal("00:09:59,999")
+        expect(cue_time(107892, 30000, 1001, ".")).to_equal("00:59:59.996")

@@ -62,10 +62,10 @@ pub fn media_workspaces() -> [Workspace]:
         Workspace(name: "Canvas", operations: ["layer.add", "layer.opacity", "layer.visible", "layer.mask", "paint.stroke", "import-image", "export-png"],
             limits: "8-bit sRGB; round brush; no text or vector tools"),
         Workspace(name: "3D", operations: ["mesh.add", "mesh.move_vertex", "mesh.add_face", "mesh.delete_face", "export-obj"], limits: "mesh data only: no viewport, materials, UV editing or camera"),
-        Workspace(name: "Animate", operations: ["animation.key"], limits: "linear keys for yaw_deg and layer opacity"),
+        Workspace(name: "Animate", operations: ["animation.key"], limits: "linear and held keys for yaw_deg and layer opacity"),
         Workspace(name: "Composite", operations: [], limits: "no node graph yet"),
-        Workspace(name: "Edit", operations: ["clip.insert", "clip.split", "clip.trim_in", "clip.trim_out", "clip.move", "clip.ripple_delete"],
-            limits: "no transitions or linked audio"),
+        Workspace(name: "Edit", operations: ["clip.insert", "clip.split", "clip.trim_in", "clip.trim_out", "clip.move", "clip.ripple_delete", "clip.roll", "transcript.cut", "caption.add", "caption.text", "caption.remove", "export-captions"],
+            limits: "no transitions or linked audio; captions are typed, not recognized from speech, and not drawn on video"),
         Workspace(name: "Audio", operations: ["audio.add", "audio.gain"], limits: "no effects, automation, recording or playback"),
         Workspace(name: "Color", operations: ["layer.exposure"], limits: "exposure of a canvas layer only"),
         Workspace(name: "Deliver", operations: ["export-video", "export-audio"], limits: "uncompressed Y4M and WAV only")

@@ -11,10 +11,13 @@ use std.common.media.timeline.{Clip}
 use std.common.engine.math3d.{Vec3}
 use src.media.core.error.{MediaError, MediaErrorKind, media_error}
 use src.media.core.edit.{MediaEdit}
+use src.media.core.caption.{Caption, valid_lang}
+use src.media.core.project.{CurveKey}
 
 pub enum RequestBody:
     Describe
     Query(at: i64, frame: i64)
+    Transcript(at: i64)
     Sample(at: i64, layer: text, x: i64, y: i64)
     Plan(base: i64, edits: [MediaEdit])
     Preview(base: i64, plan: text, frames: [i64])
@@ -202,8 +205,9 @@ fn _edit(v: JsonValue) -> Result<MediaEdit, MediaError>:
     if op == "animation.key":
         val _ = _fields(v, ["op", "id", "property", "frame", "value", "interpolation"])?
         val property = _text(v, "property")?
-        if _text(v, "interpolation")? != "linear":
-            return Err(_bad("interpolation must be linear"))
+        val interpolation = _text(v, "interpolation")?
+        if interpolation != "linear" and interpolation != "hold":
+            return Err(_bad("interpolation must be linear or hold"))
         var value = 0.0
         if property == "yaw_deg":
             value = _number(v, "value", -3600.0, 3600.0)?
@@ -211,7 +215,7 @@ fn _edit(v: JsonValue) -> Result<MediaEdit, MediaError>:
             value = _number(v, "value", 0.0, 1.0)?
         else:
             return Err(_bad("property must be yaw_deg or opacity"))
-        return Ok(MediaEdit.AnimationKey(id: _id(v, "id")?, property: property, frame: _int(v, "frame", 0)?, value: value))
+        return Ok(MediaEdit.AnimationKey(id: _id(v, "id")?, property: property, key: CurveKey(frame: _int(v, "frame", 0)?, value: value, hold: interpolation == "hold")))
     if op == "clip.insert":
         val _ = _fields(v, ["op", "id", "track", "source", "start", "source_in", "source_out", "source_duration"])?
         val source = _text(v, "source")?
@@ -235,6 +239,28 @@ fn _edit(v: JsonValue) -> Result<MediaEdit, MediaError>:
     if op == "clip.ripple_delete":
         val _ = _fields(v, ["op", "id"])?
         return Ok(MediaEdit.ClipRippleDelete(id: _id(v, "id")?))
+    if op == "clip.roll":
+        val _ = _fields(v, ["op", "id", "right_id", "frame"])?
+        return Ok(MediaEdit.ClipRoll(left_id: _id(v, "id")?, right_id: _id(v, "right_id")?, frame: _int(v, "frame", 0)?))
+    if op == "transcript.cut":
+        val _ = _fields(v, ["op", "id", "from_frame", "to_frame", "right_id"])?
+        return Ok(MediaEdit.TranscriptCut(id: _id(v, "id")?, from_frame: _int(v, "from_frame", 0)?, to_frame: _int(v, "to_frame", 1)?, right_id: _id(v, "right_id")?))
+    if op == "caption.add":
+        val _ = _fields(v, ["op", "id", "source", "lang", "from_frame", "to_frame", "text"])?
+        val source = _text(v, "source")?
+        val lang = _text(v, "lang")?
+        if not safe_relative_path(source):
+            return Err(_bad("source must be a path inside the project"))
+        if not valid_lang(lang):
+            return Err(_bad("lang must be a language tag such as ko or en-US"))
+        return Ok(MediaEdit.CaptionAdd(caption: Caption(id: _id(v, "id")?, source: source, lang: lang,
+            from_frame: _int(v, "from_frame", 0)?, to_frame: _int(v, "to_frame", 1)?, words: _text(v, "text")?)))
+    if op == "caption.text":
+        val _ = _fields(v, ["op", "id", "text"])?
+        return Ok(MediaEdit.CaptionText(id: _id(v, "id")?, words: _text(v, "text")?))
+    if op == "caption.remove":
+        val _ = _fields(v, ["op", "id"])?
+        return Ok(MediaEdit.CaptionRemove(id: _id(v, "id")?))
     if op == "audio.add":
         val _ = _fields(v, ["op", "id", "source"])?
         val source = _text(v, "source")?
@@ -267,6 +293,9 @@ fn _body(v: JsonValue, op: text) -> Result<RequestBody, MediaError>:
     if op == "media.query":
         val _ = _fields(v, head + ["at", "frame"])?
         return Ok(RequestBody.Query(at: _int(v, "at", 0)?, frame: _int(v, "frame", 0)?))
+    if op == "media.transcript":
+        val _ = _fields(v, head + ["at"])?
+        return Ok(RequestBody.Transcript(at: _int(v, "at", 0)?))
     if op == "media.sample":
         val _ = _fields(v, head + ["at", "layer", "x", "y"])?
         val layer = _text(v, "layer")?
