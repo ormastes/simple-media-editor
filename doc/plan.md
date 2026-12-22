@@ -14,9 +14,10 @@ same undoable edits.
 
 ## Next
 1. Open the window on a machine with a display and `spl_winit`, and paint with a real pointer.
-2. Ship a native build once the compiler stops truncating fractions; `src/media/self_check.spl` tells when.
+2. Recheck `simple native-build` and `simple run` with the first release after rc.82: the fraction defect is
+   fixed in the compiler source since 2026-12-22, and ormastes/simple#19710 binds the durable file calls.
 3. `simple-ide --profile media` as host.
-4. Text and vector tools on the canvas (A05), then linked audio and roll (A10).
+4. Text and vector tools on the canvas (A05), then linked audio (A10).
 
 ## Decisions
 - Clip sources must match the canvas size and frame rate. Refusing is better than silent scaling.

@@ -20,8 +20,9 @@ spm install simple-media-editor --source
 
 **No released compiler runs the editor yet.** It works with a compiler built from the
 `ormastes/simple` source (see [Running Locally](#running-locally)). With the released
-rc-1.0.0-rc.82, `simple run` stops at `rt_file_fsync` (no runtime binding), and `simple native-build`
-gives a program that truncates some fractions. The editor detects the second case at start and
+rc-1.0.0-rc.82, `simple run` stops at `rt_file_fsync` (fix proposed in ormastes/simple#19710), and
+`simple native-build` gives a program that truncates some fractions (fixed in the compiler source on
+2026-12-22, after that release). The editor detects the second case at start and
 opens no project. No real window has been opened yet; `gui --capture` draws the same picture to a file.
 
 ## What works today
@@ -29,8 +30,8 @@ opens no project. No real window has been opened yet; `gui --capture` draws the 
 | Workspace | Works | Not yet |
 |---|---|---|
 | **Canvas** | layers, opacity, visibility, masks, round brush and eraser, image import, PNG export | text, vector tools, 16-bit color, RAW |
-| **Animate** | linear keys for layer opacity and `yaw_deg` | holds, cameras, parenting |
-| **Edit** | insert, split, trim, move, ripple delete, exact rational frame rates | roll, transitions, linked audio |
+| **Animate** | linear and held keys for layer opacity and `yaw_deg` | cameras, parenting |
+| **Edit** | insert, split, trim, move, roll, ripple delete, exact rational frame rates; captions that follow their clip, cutting a spoken passage, SRT and VTT export | speech recognition, captions drawn on video, transitions, linked audio |
 | **Audio** | WAV tracks, gain, stereo mix | playback, recording, effects, automation |
 | **Color** | exposure of a canvas layer | scopes, grading |
 | **3D** | OBJ mesh add, move vertex, add and delete face, OBJ export | viewport, materials, UV editing |
@@ -49,6 +50,7 @@ simple run src/main.spl -- run --project film --input edits.jsonl     # or --inp
 simple run src/main.spl -- export-png --project film --output frame.png
 simple run src/main.spl -- export-video --project film --output film.y4m
 simple run src/main.spl -- export-audio --project film --output film.wav
+simple run src/main.spl -- export-captions --project film --lang ko --output film.ko.srt
 simple run src/main.spl -- gui --project film                         # needs a display and spl_winit
 simple run src/main.spl -- gui --project film --capture window.png    # the window as a picture
 ```

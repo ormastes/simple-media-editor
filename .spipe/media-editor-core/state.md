@@ -24,5 +24,7 @@ ship: PR open, waits for the SDK PR
 - rule since then: run each spec interpreted and compiled.
 - native build with rc.82: links in about 10 minutes, runs, and computes wrong fractions. `self_check.spl` refuses it.
 - evidence: 12 rounds of `kill -9` during saves, no acknowledged edit lost.
-- blocked: no display, no spl_winit library, native arithmetic.
+- blocked: no display, no spl_winit library, native arithmetic (fixed in the compiler source after rc.82, not released).
+- next branch `work/media-editor-transcript`: captions, passage cut, roll, held keys, folder sync. PASS `transcript_spec`, `save_recover_spec`
+- SDK PR for `simple run`: https://github.com/ormastes/simple/pull/19710
 - SDK PR: https://github.com/ormastes/simple/pull/19703
