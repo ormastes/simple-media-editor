@@ -8,6 +8,7 @@ use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_valu
 use std.common.drawing.raster_edit.{PixelRect, StrokeSpec}
 use std.common.drawing.raster_stamp.{StampPoint}
 use std.common.media.timeline.{Clip}
+use std.common.engine.math3d.{Vec3}
 use src.media.core.error.{MediaError, MediaErrorKind, media_error}
 use src.media.core.edit.{MediaEdit}
 
@@ -243,6 +244,19 @@ fn _edit(v: JsonValue) -> Result<MediaEdit, MediaError>:
     if op == "audio.gain":
         val _ = _fields(v, ["op", "id", "db"])?
         return Ok(MediaEdit.AudioGain(id: _id(v, "id")?, db: _number(v, "db", -120.0, 12.0)?))
+    if op == "mesh.add":
+        val _ = _fields(v, ["op", "id", "obj"])?
+        return Ok(MediaEdit.MeshAdd(id: _id(v, "id")?, obj: _text(v, "obj")?))
+    if op == "mesh.move_vertex":
+        val _ = _fields(v, ["op", "id", "vertex", "x", "y", "z"])?
+        val to = Vec3(x: _number(v, "x", -1000000.0, 1000000.0)?, y: _number(v, "y", -1000000.0, 1000000.0)?, z: _number(v, "z", -1000000.0, 1000000.0)?)
+        return Ok(MediaEdit.MeshMoveVertex(id: _id(v, "id")?, vertex: _int(v, "vertex", 0)?, to: to))
+    if op == "mesh.add_face":
+        val _ = _fields(v, ["op", "id", "a", "b", "c"])?
+        return Ok(MediaEdit.MeshAddFace(id: _id(v, "id")?, a: _int(v, "a", 0)?, b: _int(v, "b", 0)?, c: _int(v, "c", 0)?))
+    if op == "mesh.delete_face":
+        val _ = _fields(v, ["op", "id", "face"])?
+        return Ok(MediaEdit.MeshDeleteFace(id: _id(v, "id")?, face: _int(v, "face", 0)?))
     Err(_bad("unknown edit '{op}'"))
 
 fn _body(v: JsonValue, op: text) -> Result<RequestBody, MediaError>:

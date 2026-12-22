@@ -1,0 +1,181 @@
+# A project folder on disk.
+#
+#   project.sdn        the root: format, revision and the names of three chunks
+#   chunks/<sha256>    immutable content
+#   project.lock       held while a process edits the project
+#
+# A save writes and syncs new chunks first and replaces the root last. Until
+# the root is replaced, reopening gives the previous revision; afterwards the
+# new one. Chunks that no root names are removed after the root is safe.
+
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes_durable, file_read_regular_no_follow_bounded_bytes, file_lock, file_unlock}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_exists, file_delete, is_file}
+use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+use src.media.core.project.{MediaProject}
+use src.media.core.session.{MediaSession, Commit}
+use src.media.protocol.service.{MediaService, Receipt}
+use src.media.store.chunk.{ChunkStore, valid_hash}
+use src.media.store.codec.{encode_state, decode_state, encode_deltas, decode_deltas, records_of}
+use src.media.store.record.{Record, corrupt, record_line, record_parse}
+
+pub val PROJECT_FORMAT: text = "simple.media_project"
+pub val PROJECT_VERSION: i64 = 1
+
+# Where a test stops a save, as a crash would
+pub enum SaveStop:
+    Never
+    BeforeRoot
+    BeforeCollect
+
+pub class ProjectStore:
+    dir: text
+    lock: i64
+    chunks: ChunkStore
+    saved_revision: i64
+
+fn _io(detail: text) -> MediaError:
+    media_error(MediaErrorKind.Io, detail)
+
+impl ProjectStore:
+    static fn _locked(dir: text) -> Result<ProjectStore, MediaError>:
+        val lock = file_lock(dir + "/project.lock", 2)
+        if lock < 0:
+            return Err(_io("another process is editing {dir}"))
+        Ok(ProjectStore(dir: dir, lock: lock, chunks: ChunkStore.at(dir), saved_revision: -1))
+
+    static fn create(dir: text, project: MediaProject) -> Result<(ProjectStore, MediaService), MediaError>:
+        """Start a project in a folder that holds none."""
+        if is_file(dir + "/project.sdn"):
+            return Err(_io("{dir} already holds a project"))
+        if not dir_exists(dir + "/chunks") and not dir_create_all(dir + "/chunks"):
+            return Err(_io("cannot create {dir}"))
+        var store = ProjectStore._locked(dir)?
+        var service = MediaService.open(project)
+        match store.save(service, SaveStop.Never):
+            case Err(e):
+                store.close()
+                Err(e)
+            case Ok(_): Ok((store, service))
+
+    static fn open(dir: text) -> Result<(ProjectStore, MediaService), MediaError>:
+        """Open the last published revision with its undo history and receipts."""
+        if not is_file(dir + "/project.sdn"):
+            return Err(_io("{dir} holds no project"))
+        var store = ProjectStore._locked(dir)?
+        match store._load():
+            case Err(e):
+                store.close()
+                Err(e)
+            case Ok(service): Ok((store, service))
+
+    me close():
+        """Release the project for other processes."""
+        if self.lock >= 0:
+            file_unlock(self.lock)
+            self.lock = -1
+
+    me _load() -> Result<MediaService, MediaError>:
+        val bytes = match file_read_regular_no_follow_bounded_bytes(self.dir + "/project.sdn", 65536):
+            case Err(e): return Err(corrupt("project.sdn is unreadable: {e}"))
+            case Ok(b): b
+        val content = match validated_utf8_bytes_to_text_linear(bytes):
+            case Err(_): return Err(corrupt("project.sdn is not text"))
+            case Ok(s): s
+        val root = record_parse(content)?
+        if root.t("format")? != PROJECT_FORMAT:
+            return Err(corrupt("project.sdn is not a media project"))
+        val version = root.i("version")?
+        if version != PROJECT_VERSION:
+            return Err(media_error(MediaErrorKind.Unsupported, "project version {version}; this editor reads version {PROJECT_VERSION}"))
+        val state = self.chunks.get_text(root.t("state")?)?
+        val project = decode_state(self.chunks, state)?
+        if project.revision != root.i("revision")?:
+            return Err(corrupt("the root and the state disagree on the revision"))
+        var service = MediaService.open(project)
+        val w = project.canvas.width.to_i64()
+        val h = project.canvas.height.to_i64()
+        val history = self.chunks.get_text(root.t("history")?)?
+        for r in records_of(history)?:
+            self.chunks.refs = []
+            val name = r.t("data")?
+            val content = self.chunks.get_text(name)?
+            val deltas = decode_deltas(self.chunks, content, w, h)?
+            val commit = Commit(id: r.t("id")?, deltas: deltas, stored: name, refs: self.chunks.refs)
+            if r.b("undone")?:
+                service.session.undone.push(commit)
+            else:
+                service.session.done.push(commit)
+        val receipts = self.chunks.get_text(root.t("receipts")?)?
+        for r in records_of(receipts)?:
+            service.receipts.push(Receipt(request: r.t("request")?, body: r.t("body")?, reply: r.t("reply")?, changed: true))
+        self.saved_revision = project.revision
+        Ok(service)
+
+    me _store_commits(commits: [Commit], w: i64, h: i64) -> Result<[Commit], MediaError>:
+        var out: [Commit] = []
+        for c in commits:
+            if c.stored != "":
+                out.push(c)
+            else:
+                self.chunks.refs = []
+                val content = encode_deltas(self.chunks, c.deltas, w, h)?
+                val name = self.chunks.put_text(content)?
+                out.push(Commit(id: c.id, deltas: c.deltas, stored: name, refs: self.chunks.refs))
+        Ok(out)
+
+    me save(service: MediaService, stop: SaveStop) -> Result<bool, MediaError>:
+        """Publish the current revision. False when a test stopped it early."""
+        if self.lock < 0:
+            return Err(_io("the project is closed"))
+        val session = service.session
+        val p = session.project
+        val w = p.canvas.width.to_i64()
+        val h = p.canvas.height.to_i64()
+        session.done = self._store_commits(session.done, w, h)?
+        session.undone = self._store_commits(session.undone, w, h)?
+        self.chunks.refs = []
+        val state_text = encode_state(self.chunks, p)?
+        val state = self.chunks.put_text(state_text)?
+        var history_text = ""
+        for c in session.done:
+            history_text = history_text + _history_line(c, false)
+        for c in session.undone:
+            history_text = history_text + _history_line(c, true)
+        val history = self.chunks.put_text(history_text)?
+        var receipt_text = ""
+        for r in service.receipts:
+            if r.changed:
+                receipt_text = receipt_text + record_line([("request", SdnValue.String(r.request)), ("body", SdnValue.String(r.body)), ("reply", SdnValue.String(r.reply))])
+        val receipts = self.chunks.put_text(receipt_text)?
+        if val SaveStop.BeforeRoot = stop:
+            return Ok(false)
+        val root = record_line([("format", SdnValue.String(PROJECT_FORMAT)), ("version", SdnValue.Int(PROJECT_VERSION)),
+            ("name", SdnValue.String(p.name)), ("revision", SdnValue.Int(p.revision)), ("state", SdnValue.String(state)),
+            ("history", SdnValue.String(history)), ("receipts", SdnValue.String(receipts))])
+        if not file_atomic_write_bytes_durable(self.dir + "/project.sdn", root.bytes()):
+            return Err(_io("cannot replace {self.dir}/project.sdn"))
+        self.saved_revision = p.revision
+        if val SaveStop.BeforeCollect = stop:
+            return Ok(false)
+        self._collect(session)
+        Ok(true)
+
+    me _collect(session: MediaSession):
+        var live: Dict<text, bool> = {}
+        for name in self.chunks.refs:
+            live[name] = true
+        for c in session.done + session.undone:
+            for name in c.refs:
+                live[name] = true
+        for entry in dir_list(self.chunks.dir):
+            val name = entry.split("/").last() ?? ""
+            # Only files that this store names are its own to remove
+            if valid_hash(name) and not live.contains_key(name):
+                file_delete(self.chunks.dir + "/" + name)
+                self.chunks.known.remove(name)
+
+fn _history_line(c: Commit, undone: bool) -> text:
+    record_line([("id", SdnValue.String(c.id)), ("data", SdnValue.String(c.stored)), ("undone", SdnValue.Bool(undone))])

@@ -6,6 +6,7 @@
 use std.common.drawing.document.{DrawingDocument, DrawingLayer}
 use std.common.media.timecode.{frame_to_audio_sample}
 use std.common.media.timeline.{Clip, Timeline, timeline_new}
+use std.nogc_async_mut.engine.component.mesh.{MeshData}
 use src.media.core.error.{MediaError, MediaErrorKind, media_error}
 
 # A canvas layer under the stable text ID that people and scripts use
@@ -28,6 +29,10 @@ pub struct AudioTrack:
     # WAV file, relative to the project folder; empty = no source yet
     source: text
 
+pub struct MeshAsset:
+    id: text
+    mesh: MeshData
+
 pub struct MediaProject:
     name: text
     revision: i64
@@ -41,6 +46,7 @@ pub struct MediaProject:
     curves: [Curve]
     timeline: Timeline
     audio: [AudioTrack]
+    meshes: [MeshAsset]
 
 pub struct ProjectSettings:
     name: text
@@ -69,7 +75,7 @@ pub fn project_new(s: ProjectSettings) -> Result<MediaProject, MediaError>:
                 sample_rate: s.sample_rate, duration_frames: s.duration_frames,
                 canvas: DrawingDocument.create(s.width.to_i32(), s.height.to_i32()),
                 layers: [LayerRef(id: "L-background", layer_id: 0)],
-                locked: [], curves: [], timeline: timeline, audio: []
+                locked: [], curves: [], timeline: timeline, audio: [], meshes: []
             ))
 
 impl MediaProject:
@@ -92,6 +98,12 @@ impl MediaProject:
         for a in self.audio:
             if a.id == id:
                 return Some(a)
+        None
+
+    fn mesh(id: text) -> MeshData?:
+        for m in self.meshes:
+            if m.id == id:
+                return Some(m.mesh)
         None
 
     fn clip(id: text) -> Clip?:

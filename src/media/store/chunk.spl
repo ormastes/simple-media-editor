@@ -1,0 +1,161 @@
+# Immutable, content-addressed files of a project: chunks/<sha256>.
+#
+# A chunk is written once under the hash of its bytes and checked against that
+# hash on every read, so a torn or altered file is reported, never used.
+
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes_durable, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io_runtime.{file_size, is_file}
+use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+use src.media.store.record.{corrupt}
+
+pub val TILE_PX: i64 = 256
+pub val MAX_CHUNK_BYTES: i64 = 268435456
+
+pub class ChunkStore:
+    dir: text
+    # Hashes known to be on disk
+    known: Dict<text, bool>
+    # Hashes that the save in progress refers to
+    refs: [text]
+
+fn _hex_digit(n: i64) -> text:
+    "0123456789abcdef".substring(n, n + 1)
+
+pub fn hash_name(bytes: [u8]) -> text:
+    var out: [text] = []
+    for b in sha256_bytes(bytes):
+        val n = b.to_i64()
+        out.push(_hex_digit(n / 16) + _hex_digit(n % 16))
+    out.join("")
+
+pub fn valid_hash(name: text) -> bool:
+    if name.byte_len() != 64:
+        return false
+    var i = 0
+    while i < 64:
+        val b = name.byte_at(i)
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)):
+            return false
+        i = i + 1
+    true
+
+impl ChunkStore:
+    static fn at(project_dir: text) -> ChunkStore:
+        ChunkStore(dir: project_dir + "/chunks", known: {}, refs: [])
+
+    me put(bytes: [u8]) -> Result<text, MediaError>:
+        """Store bytes durably and return their name."""
+        if bytes.len() > MAX_CHUNK_BYTES:
+            return Err(media_error(MediaErrorKind.Io, "a chunk of {bytes.len()} bytes is over the limit"))
+        val name = hash_name(bytes)
+        self.refs.push(name)
+        if not self.known.contains_key(name):
+            val path = self.dir + "/" + name
+            if not is_file(path) or file_size(path) != bytes.len():
+                if not file_atomic_write_bytes_durable(path, bytes):
+                    return Err(media_error(MediaErrorKind.Io, "cannot write {path}"))
+            self.known[name] = true
+        Ok(name)
+
+    me put_text(content: text) -> Result<text, MediaError>:
+        self.put(content.bytes())
+
+    me get(name: text) -> Result<[u8], MediaError>:
+        """Read a chunk and prove that its content is unchanged."""
+        if not valid_hash(name):
+            return Err(corrupt("'{name}' is not a chunk name"))
+        match file_read_regular_no_follow_bounded_bytes(self.dir + "/" + name, MAX_CHUNK_BYTES):
+            case Err(e): Err(corrupt("chunk {name} is missing or unreadable"))
+            case Ok(bytes):
+                if hash_name(bytes) != name:
+                    return Err(corrupt("chunk {name} was altered"))
+                self.known[name] = true
+                self.refs.push(name)
+                Ok(bytes)
+
+    me get_text(name: text) -> Result<text, MediaError>:
+        val bytes = self.get(name)?
+        match validated_utf8_bytes_to_text_linear(bytes):
+            case Ok(s): Ok(s)
+            case Err(_): Err(corrupt("chunk {name} is not text"))
+
+    me put_plane(words: [i64], width: i64, height: i64) -> Result<text, MediaError>:
+        """Store a grid of 32-bit words as tiles; a tile of one value needs no file."""
+        var lines = "plane {width} {height} {TILE_PX}\n"
+        var ty: i64 = 0
+        while ty < height:
+            var tx: i64 = 0
+            while tx < width:
+                val x1 = if tx + TILE_PX < width: tx + TILE_PX else: width
+                val y1 = if ty + TILE_PX < height: ty + TILE_PX else: height
+                val first = words[ty * width + tx]
+                var bytes: [u8] = []
+                var uniform = true
+                var y = ty
+                while y < y1:
+                    var i = y * width + tx
+                    val stop = y * width + x1
+                    while i < stop:
+                        val w = words[i]
+                        if w != first:
+                            uniform = false
+                        bytes.push((w & 255) as u8)
+                        bytes.push(((w >> 8) & 255) as u8)
+                        bytes.push(((w >> 16) & 255) as u8)
+                        bytes.push(((w >> 24) & 255) as u8)
+                        i = i + 1
+                    y = y + 1
+                if uniform:
+                    lines = lines + "u {first}\n"
+                else:
+                    lines = lines + "c {self.put(bytes)?}\n"
+                tx = tx + TILE_PX
+            ty = ty + TILE_PX
+        self.put_text(lines)
+
+    me get_plane(name: text, width: i64, height: i64) -> Result<[i64], MediaError>:
+        """Read a grid of exactly the given size."""
+        val lines = self.get_text(name)?.split("\n")
+        if lines[0] != "plane {width} {height} {TILE_PX}":
+            return Err(corrupt("plane {name} is not {width}x{height}"))
+        var words: [i64] = [0; width * height]
+        var n = 1
+        var ty: i64 = 0
+        while ty < height:
+            var tx: i64 = 0
+            while tx < width:
+                val x1 = if tx + TILE_PX < width: tx + TILE_PX else: width
+                val y1 = if ty + TILE_PX < height: ty + TILE_PX else: height
+                if n >= lines.len() or lines[n].len() < 3:
+                    return Err(corrupt("plane {name} has too few tiles"))
+                val rest = lines[n].substring(2, lines[n].len())
+                var bytes: [u8] = []
+                var value: i64 = 0
+                val uniform = lines[n].starts_with("u ")
+                if uniform:
+                    match rest.parse_i64():
+                        case Some(v): value = v
+                        case None: return Err(corrupt("plane {name} has a bad tile"))
+                else:
+                    bytes = self.get(rest)?
+                    if bytes.len() != (x1 - tx) * (y1 - ty) * 4:
+                        return Err(corrupt("tile {rest} has the wrong size"))
+                var b: i64 = 0
+                var y = ty
+                while y < y1:
+                    var i = y * width + tx
+                    val stop = y * width + x1
+                    while i < stop:
+                        if uniform:
+                            words[i] = value
+                        else:
+                            words[i] = bytes[b].to_i64() + bytes[b + 1].to_i64() * 256 + bytes[b + 2].to_i64() * 65536 + bytes[b + 3].to_i64() * 16777216
+                            b = b + 4
+                        i = i + 1
+                    y = y + 1
+                n = n + 1
+                tx = tx + TILE_PX
+            ty = ty + TILE_PX
+        Ok(words)

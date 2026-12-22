@@ -6,6 +6,7 @@
 use std.common.json.value.{JsonValue}
 use std.common.drawing.composite.{flatten_document}
 use std.common.drawing.pixel.{rgba8_unpack}
+use std.common.crypto.sha256.{sha256_text}
 use src.media.contract.{media_workspaces}
 use src.media.core.error.{MediaError, MediaErrorKind, media_error}
 use src.media.core.project.{MediaProject, curve_sample}
@@ -17,8 +18,11 @@ pub val MAX_RECEIPTS: i64 = 1024
 
 pub struct Receipt:
     request: text
+    # SHA-256 of the canonical request
     body: text
     reply: text
+    # True for apply, undo and redo; only those outlive the process
+    changed: bool
 
 pub class MediaService:
     session: MediaSession
@@ -87,7 +91,7 @@ impl MediaService:
             case Ok(v):
                 match request_decode(v):
                     case Err(e): _refusal(e, revision, -1)
-                    case Ok(q): self._answer(q, json_canonical(v))
+                    case Ok(q): self._answer(q, "{sha256_text(json_canonical(v))}")
 
     me _answer(q: Request, body: text) -> text:
         val p = self.session.project
@@ -103,7 +107,7 @@ impl MediaService:
             case Ok(fields):
                 val reply = json_write(json_object([("ok", JsonValue.Bool(true)), ("request", JsonValue.Str(q.id)),
                     ("revision", JsonValue.Int(self.session.project.revision))] + fields))
-                self._store(Receipt(request: q.id, body: body, reply: reply))
+                self._store(Receipt(request: q.id, body: body, reply: reply, changed: self.session.project.revision != p.revision))
                 reply
 
     me _store(r: Receipt):

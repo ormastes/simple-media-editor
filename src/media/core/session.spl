@@ -5,19 +5,25 @@
 
 use src.media.core.error.{MediaError, MediaErrorKind, media_error}
 use src.media.core.project.{MediaProject}
-use src.media.core.edit.{MediaEdit, MediaDelta, edit_prepare, delta_apply, delta_invert}
+use src.media.core.edit.{MediaEdit, MediaDelta, edit_prepare, delta_apply, delta_invert, delta_words}
 
 pub val MAX_PLANS: i64 = 64
 pub val MAX_COMMITS: i64 = 200
+# Undo history keeps at most this many pixel words (512 MiB)
+pub val MAX_HISTORY_WORDS: i64 = 67108864
 
 pub struct EditPlan:
     id: text
     base: i64
     deltas: [MediaDelta]
 
+# `stored` names the saved copy and `refs` every chunk that it needs; both are
+# empty until the store writes the commit.
 pub struct Commit:
     id: text
     deltas: [MediaDelta]
+    stored: text = ""
+    refs: [text] = []
 
 pub struct PlanFailure:
     index: i64
@@ -28,7 +34,6 @@ pub class MediaSession:
     plans: [EditPlan]
     done: [Commit]
     undone: [Commit]
-    next_gesture: i64
 
 fn _apply_all(p: MediaProject, deltas: [MediaDelta]) -> Result<MediaProject, MediaError>:
     var cur = p
@@ -46,7 +51,7 @@ fn _inverse(deltas: [MediaDelta]) -> [MediaDelta]:
 
 impl MediaSession:
     static fn open(project: MediaProject) -> MediaSession:
-        MediaSession(project: project, plans: [], done: [], undone: [], next_gesture: 0)
+        MediaSession(project: project, plans: [], done: [], undone: [])
 
     fn _check_base(base: i64) -> Result<bool, MediaError>:
         if base != self.project.revision:
@@ -103,13 +108,7 @@ impl MediaSession:
         val next = _apply_all(self.project, plan.deltas)?
         self._publish(next)
         self.done.push(Commit(id: commit_id, deltas: plan.deltas))
-        if self.done.len() > MAX_COMMITS:
-            var kept: [Commit] = []
-            var i = 1
-            while i < self.done.len():
-                kept.push(self.done[i])
-                i = i + 1
-            self.done = kept
+        self.done = _within_budget(self.done)
         self.undone = []
         Ok(self.project.revision)
 
@@ -151,14 +150,12 @@ impl MediaSession:
 
     me perform(edits: [MediaEdit]) -> Result<text, MediaError>:
         """Plan and apply one interactive gesture; returns its commit ID."""
-        val n = self.next_gesture
-        self.next_gesture = n + 1
         val base = self.project.revision
-        match self.plan("p-gesture-{n}", base, edits):
+        match self.plan("gp-{base}", base, edits):
             case Err(f): Err(f.error)
             case Ok(plan):
-                val _ = self.apply(base, plan.id, "c-gesture-{n}")?
-                Ok("c-gesture-{n}")
+                val _ = self.apply(base, plan.id, "g-{base}")?
+                Ok("g-{base}")
 
 fn _without_last(items: [Commit]) -> [Commit]:
     var out: [Commit] = []
@@ -166,4 +163,24 @@ fn _without_last(items: [Commit]) -> [Commit]:
     while i < items.len() - 1:
         out.push(items[i])
         i = i + 1
+    out
+
+fn _within_budget(items: [Commit]) -> [Commit]:
+    # The newest commit always stays, so the last edit can be undone
+    var first = items.len() - 1
+    var words: i64 = 0
+    var i = first
+    while i >= 0 and items.len() - i <= MAX_COMMITS:
+        for d in items[i].deltas:
+            words = words + delta_words(d)
+        if words > MAX_HISTORY_WORDS and i < items.len() - 1:
+            break
+        first = i
+        i = i - 1
+    if first <= 0:
+        return items
+    var out: [Commit] = []
+    while first < items.len():
+        out.push(items[first])
+        first = first + 1
     out

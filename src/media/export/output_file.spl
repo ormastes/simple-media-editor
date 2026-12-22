@@ -1,0 +1,55 @@
+# A new output file that appears complete or not at all.
+#
+# Bytes go to <path>.partial; finish() moves it into place. An existing output
+# is never replaced.
+
+use std.nogc_sync_mut.io.external_file.{external_file_write_bytes_at}
+use std.nogc_sync_mut.io_runtime.{file_delete, file_exists, file_rename}
+use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+
+pub class OutputFile:
+    path: text
+    partial: text
+    written: i64
+
+fn _io(detail: text) -> MediaError:
+    media_error(MediaErrorKind.Io, detail)
+
+impl OutputFile:
+    static fn begin(path: text) -> Result<OutputFile, MediaError>:
+        if file_exists(path):
+            return Err(_io("{path} exists; choose another name"))
+        val partial = path + ".partial"
+        if file_exists(partial) and not file_delete(partial):
+            return Err(_io("cannot replace the unfinished {partial}"))
+        Ok(OutputFile(path: path, partial: partial, written: 0))
+
+    me append(bytes: [u8]) -> Result<bool, MediaError>:
+        match external_file_write_bytes_at(self.partial, self.written, bytes):
+            case Ok(n):
+                if n != bytes.len():
+                    self.discard()
+                    return Err(_io("{self.path} is incomplete; is the disk full?"))
+                self.written = self.written + n
+                Ok(true)
+            case Err(_):
+                self.discard()
+                Err(_io("cannot write {self.path}"))
+
+    fn discard():
+        if file_exists(self.partial):
+            file_delete(self.partial)
+
+    fn finish() -> Result<bool, MediaError>:
+        if file_exists(self.path):
+            self.discard()
+            return Err(_io("{self.path} appeared during the export"))
+        if not file_rename(self.partial, self.path):
+            self.discard()
+            return Err(_io("cannot create {self.path}"))
+        Ok(true)
+
+pub fn write_new_file(path: text, bytes: [u8]) -> Result<bool, MediaError>:
+    var out = OutputFile.begin(path)?
+    out.append(bytes)?
+    out.finish()

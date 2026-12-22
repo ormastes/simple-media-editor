@@ -9,8 +9,12 @@ use std.common.drawing.raster_stamp.{StampPoint}
 use std.common.drawing.pixel.{rgba_words_to_argb_u32, argb_u32_to_rgba_words}
 use std.common.image.photo.adjust.{photo_document_new, photo_document_with_edit, photo_document_render, photo_edit_exposure}
 use std.common.media.timeline.{Clip, TimelineEdit, TimelineError, timeline_apply, edit_invert, edit_insert, edit_split, edit_trim_in, edit_trim_out, edit_move, edit_ripple_delete}
+use std.common.engine.math3d.{Vec3}
+use std.nogc_async_mut.engine.component.mesh.{MeshData}
+use std.nogc_async_mut.engine.mesh_authoring.mesh_edit.{MeshEditCommand, mesh_edit_move_vertex, mesh_edit_add_face, mesh_edit_delete_face, mesh_edit_apply, mesh_edit_invert}
+use std.nogc_async_mut.engine.mesh_authoring.mesh_obj.{mesh_from_obj, obj_error_text}
 use src.media.core.error.{MediaError, MediaErrorKind, media_error}
-use src.media.core.project.{MediaProject, LayerRef, Curve, CurveKey, AudioTrack, curve_with_key}
+use src.media.core.project.{MediaProject, LayerRef, Curve, CurveKey, AudioTrack, MeshAsset, curve_with_key}
 
 pub enum MediaEdit:
     LayerAdd(id: text)
@@ -18,6 +22,8 @@ pub enum MediaEdit:
     LayerVisible(id: text, visible: bool)
     LayerMask(id: text, rect: PixelRect, coverage: i64)
     LayerExposure(id: text, ev: f64)
+    # Replaces every pixel; words are canvas-sized RGBA (image import)
+    LayerPixels(id: text, words: [i64])
     PaintStroke(id: text, spec: StrokeSpec, samples: [StampPoint])
     AnimationKey(id: text, property: text, frame: i64, value: f64)
     ClipInsert(track: i64, clip: Clip)
@@ -28,6 +34,10 @@ pub enum MediaEdit:
     ClipRippleDelete(id: text)
     AudioAdd(id: text, source: text)
     AudioGain(id: text, db: f64)
+    MeshAdd(id: text, obj: text)
+    MeshMoveVertex(id: text, vertex: i64, to: Vec3)
+    MeshAddFace(id: text, a: i64, b: i64, c: i64)
+    MeshDeleteFace(id: text, face: i64)
 
 # The layer settings that an edit may change without touching pixels
 pub struct LayerLook:
@@ -44,6 +54,9 @@ pub enum MediaDelta:
     Clips(edit: TimelineEdit)
     Curves(before: [Curve], after: [Curve])
     Audio(before: [AudioTrack], after: [AudioTrack])
+    AddMesh(asset: MeshAsset)
+    RemoveMesh(asset: MeshAsset)
+    Mesh(id: text, command: MeshEditCommand)
 
 fn _raster_error(e: RasterError) -> MediaError:
     val kind = match e:
@@ -75,6 +88,7 @@ pub fn edit_target(e: MediaEdit) -> text:
         case LayerVisible(id, _): id
         case LayerMask(id, _, _): id
         case LayerExposure(id, _): id
+        case LayerPixels(id, _): id
         case PaintStroke(id, _, _): id
         case AnimationKey(id, _, _, _): id
         case ClipInsert(_, clip): clip.id
@@ -85,6 +99,10 @@ pub fn edit_target(e: MediaEdit) -> text:
         case ClipRippleDelete(id): id
         case AudioAdd(id, _): id
         case AudioGain(id, _): id
+        case MeshAdd(id, _): id
+        case MeshMoveVertex(id, _, _): id
+        case MeshAddFace(id, _, _, _): id
+        case MeshDeleteFace(id, _): id
 
 fn _layer(p: MediaProject, id: text) -> Result<DrawingLayer, MediaError>:
     match p.layer(id):
@@ -137,6 +155,22 @@ fn _exposure(l: DrawingLayer, ev: f64) -> Result<MediaDelta, MediaError>:
             val rect = PixelRect(x: 0, y: 0, width: l.width.to_i64(), height: l.height.to_i64())
             Ok(MediaDelta.Raster(patch: RasterPatch(layer_id: l.layer_id, rect: rect, before: l.pixels, after: argb_u32_to_rgba_words(argb))))
 
+fn _replace_pixels(l: DrawingLayer, words: [i64]) -> Result<MediaDelta, MediaError>:
+    if words.len() != l.pixels.len():
+        return Err(media_error(MediaErrorKind.Range, "{words.len()} pixels do not fill the canvas"))
+    val rect = PixelRect(x: 0, y: 0, width: l.width.to_i64(), height: l.height.to_i64())
+    Ok(MediaDelta.Raster(patch: RasterPatch(layer_id: l.layer_id, rect: rect, before: l.pixels, after: words)))
+
+fn _mesh_of(p: MediaProject, id: text) -> Result<MeshData, MediaError>:
+    match p.mesh(id):
+        case Some(m): Ok(m)
+        case None: Err(_unknown("mesh", id))
+
+fn _mesh_delta(id: text, r: Result<MeshEditCommand, text>) -> Result<MediaDelta, MediaError>:
+    match r:
+        case Err(e): Err(media_error(MediaErrorKind.Range, e))
+        case Ok(command): Ok(MediaDelta.Mesh(id: id, command: command))
+
 fn _animate(p: MediaProject, id: text, property: text, key: CurveKey) -> Result<MediaDelta, MediaError>:
     var curve = Curve(id: id, property: property, keys: [])
     match p.curve(id, property):
@@ -183,6 +217,9 @@ pub fn edit_prepare(p: MediaProject, e: MediaEdit) -> Result<MediaDelta, MediaEr
         case LayerExposure(id, ev):
             val l = _layer(p, id)?
             _exposure(l, ev)
+        case LayerPixels(id, words):
+            val l = _layer(p, id)?
+            _replace_pixels(l, words)
         case PaintStroke(id, spec, samples):
             val l = _layer(p, id)?
             match raster_prepare_stroke(p.canvas, l.layer_id, spec, samples):
@@ -211,6 +248,21 @@ pub fn edit_prepare(p: MediaProject, e: MediaEdit) -> Result<MediaDelta, MediaEr
             for a in p.audio:
                 after.push(if a.id == id: AudioTrack(id: id, gain_db: db, source: a.source) else: a)
             Ok(MediaDelta.Audio(before: p.audio, after: after))
+        case MeshAdd(id, obj):
+            if p.mesh(id).is_some():
+                return Err(media_error(MediaErrorKind.DuplicateId, "mesh '{id}' exists"))
+            match mesh_from_obj(obj):
+                case Err(err): Err(media_error(MediaErrorKind.Range, obj_error_text(err)))
+                case Ok(r): Ok(MediaDelta.AddMesh(asset: MeshAsset(id: id, mesh: r.mesh)))
+        case MeshMoveVertex(id, vertex, to):
+            val m = _mesh_of(p, id)?
+            _mesh_delta(id, mesh_edit_move_vertex(m, vertex, to))
+        case MeshAddFace(id, a, b, c):
+            val m = _mesh_of(p, id)?
+            _mesh_delta(id, mesh_edit_add_face(m, a, b, c))
+        case MeshDeleteFace(id, face):
+            val m = _mesh_of(p, id)?
+            _mesh_delta(id, mesh_edit_delete_face(m, face))
 
 pub fn delta_invert(d: MediaDelta) -> MediaDelta:
     """The delta that restores what this one replaced."""
@@ -223,6 +275,16 @@ pub fn delta_invert(d: MediaDelta) -> MediaDelta:
         case Clips(edit): MediaDelta.Clips(edit: edit_invert(edit))
         case Curves(before, after): MediaDelta.Curves(before: after, after: before)
         case Audio(before, after): MediaDelta.Audio(before: after, after: before)
+        case AddMesh(a): MediaDelta.RemoveMesh(asset: a)
+        case RemoveMesh(a): MediaDelta.AddMesh(asset: a)
+        case Mesh(id, command): MediaDelta.Mesh(id: id, command: mesh_edit_invert(command))
+
+pub fn delta_words(d: MediaDelta) -> i64:
+    """Pixel words that the delta keeps in memory, for the history budget."""
+    match d:
+        case Raster(patch): patch.before.len() + patch.after.len()
+        case Look(_, before, after): before.mask.len() + after.mask.len()
+        case _: 0
 
 fn _with(p: MediaProject, canvas: DrawingDocument, layers: [LayerRef]) -> MediaProject:
     var next = p
@@ -277,4 +339,28 @@ pub fn delta_apply(p: MediaProject, d: MediaDelta) -> Result<MediaProject, Media
         case Audio(_, after):
             var next = p
             next.audio = after
+            Ok(next)
+        case AddMesh(a):
+            var next = p
+            next.meshes = p.meshes.push(a)
+            Ok(next)
+        case RemoveMesh(a):
+            var kept: [MeshAsset] = []
+            for m in p.meshes:
+                if m.id != a.id:
+                    kept.push(m)
+            var next = p
+            next.meshes = kept
+            Ok(next)
+        case Mesh(id, command):
+            var meshes: [MeshAsset] = []
+            for m in p.meshes:
+                if m.id == id:
+                    match mesh_edit_apply(m.mesh, command):
+                        case Err(e): return Err(media_error(MediaErrorKind.StaleRevision, e))
+                        case Ok(changed): meshes.push(MeshAsset(id: id, mesh: changed))
+                else:
+                    meshes.push(m)
+            var next = p
+            next.meshes = meshes
             Ok(next)

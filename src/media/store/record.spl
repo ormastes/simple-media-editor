@@ -1,0 +1,57 @@
+# One line of a project chunk: an SDN dictionary with typed, checked reads.
+
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.parser.{parse_untrusted}
+use std.common.sdn.value.{SdnValue}
+use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+
+pub struct Record:
+    fields: Dict<text, SdnValue>
+
+pub fn corrupt(detail: text) -> MediaError:
+    media_error(MediaErrorKind.Corrupt, detail)
+
+pub fn record_line(pairs: [(text, SdnValue)]) -> text:
+    var fields: Dict<text, SdnValue> = {}
+    for p in pairs:
+        fields[p.0] = p.1
+    sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+
+pub fn record_parse(line: text) -> Result<Record, MediaError>:
+    match parse_untrusted(line):
+        case Err(e): Err(corrupt("unreadable record: {e}"))
+        case Ok(v):
+            match v.as_dict():
+                case Some(fields): Ok(Record(fields: fields))
+                case None: Err(corrupt("a record is not a dictionary"))
+
+impl Record:
+    fn _field(key: text) -> Result<SdnValue, MediaError>:
+        match self.fields.get(key):
+            case Some(v): Ok(v)
+            case None: Err(corrupt("record field '{key}' is missing"))
+
+    fn i(key: text) -> Result<i64, MediaError>:
+        val v = self._field(key)?
+        match v:
+            case SdnValue.Int(n): Ok(n)
+            case _: Err(corrupt("record field '{key}' is not a whole number"))
+
+    fn f(key: text) -> Result<f64, MediaError>:
+        val v = self._field(key)?
+        match v:
+            case SdnValue.Int(n): Ok(n.to_f64())
+            case SdnValue.Float(n): Ok(n)
+            case _: Err(corrupt("record field '{key}' is not a number"))
+
+    fn b(key: text) -> Result<bool, MediaError>:
+        val v = self._field(key)?
+        match v:
+            case SdnValue.Bool(x): Ok(x)
+            case _: Err(corrupt("record field '{key}' is not true or false"))
+
+    fn t(key: text) -> Result<text, MediaError>:
+        val v = self._field(key)?
+        match v:
+            case SdnValue.String(s): Ok(s)
+            case _: Err(corrupt("record field '{key}' is not text"))

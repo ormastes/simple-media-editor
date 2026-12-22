@@ -1,0 +1,305 @@
+# Project state and commits as record lines. Pixels, masks and meshes are
+# separate chunks that the lines name.
+
+use std.common.drawing.document.{DrawingDocument, DrawingLayer, LayerGroup}
+use std.common.drawing.raster_edit.{PixelRect, RasterPatch}
+use std.common.media.timeline.{Clip, Track, Timeline, TimelineEdit, TimelineOp, timeline_new, timeline_apply, edit_insert}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_async_mut.engine.mesh_authoring.mesh_edit.{mesh_edit_encode, mesh_edit_decode}
+use std.nogc_async_mut.engine.mesh_authoring.mesh_obj.{mesh_to_obj, mesh_from_obj, obj_error_text}
+use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+use src.media.core.project.{MediaProject, ProjectSettings, LayerRef, Curve, CurveKey, AudioTrack, MeshAsset, project_new}
+use src.media.core.edit.{MediaDelta, LayerLook}
+use src.media.store.chunk.{ChunkStore}
+use src.media.store.record.{Record, corrupt, record_line, record_parse}
+
+fn _i(n: i64) -> SdnValue:
+    SdnValue.Int(n)
+
+fn _f(n: f64) -> SdnValue:
+    SdnValue.Float(n)
+
+fn _t(s: text) -> SdnValue:
+    SdnValue.String(s)
+
+fn _b(x: bool) -> SdnValue:
+    SdnValue.Bool(x)
+
+pub fn records_of(content: text) -> Result<[Record], MediaError>:
+    var out: [Record] = []
+    for line in content.split("\n"):
+        if line != "":
+            out.push(record_parse(line)?)
+    Ok(out)
+
+fn _clip_fields(c: Clip) -> [(text, SdnValue)]:
+    [("id", _t(c.id)), ("source", _t(c.source)), ("start", _i(c.start)), ("source_in", _i(c.source_in)),
+        ("source_out", _i(c.source_out)), ("source_duration", _i(c.source_duration))]
+
+fn _clip_of(r: Record) -> Result<Clip, MediaError>:
+    Ok(Clip(id: r.t("id")?, source: r.t("source")?, start: r.i("start")?, source_in: r.i("source_in")?,
+        source_out: r.i("source_out")?, source_duration: r.i("source_duration")?))
+
+fn _curve_lines(curves: [Curve]) -> text:
+    var out = ""
+    for c in curves:
+        out = out + record_line([("k", _t("curve")), ("id", _t(c.id)), ("property", _t(c.property))])
+        for key in c.keys:
+            out = out + record_line([("k", _t("key")), ("frame", _i(key.frame)), ("value", _f(key.value))])
+    out
+
+fn _audio_lines(tracks: [AudioTrack]) -> text:
+    var out = ""
+    for a in tracks:
+        out = out + record_line([("k", _t("audio")), ("id", _t(a.id)), ("gain_db", _f(a.gain_db)), ("source", _t(a.source))])
+    out
+
+fn _audio_of(r: Record) -> Result<AudioTrack, MediaError>:
+    Ok(AudioTrack(id: r.t("id")?, gain_db: r.f("gain_db")?, source: r.t("source")?))
+
+fn _with_curve_record(curves: [Curve], r: Record) -> Result<[Curve], MediaError>:
+    if r.t("k")? == "curve":
+        return Ok(curves.push(Curve(id: r.t("id")?, property: r.t("property")?, keys: [])))
+    val n = curves.len()
+    if n == 0:
+        return Err(corrupt("a key has no curve"))
+    val last = curves[n - 1]
+    val key = CurveKey(frame: r.i("frame")?, value: r.f("value")?)
+    var out: [Curve] = []
+    for c in curves:
+        out.push(c)
+    out[n - 1] = Curve(id: last.id, property: last.property, keys: last.keys.push(key))
+    Ok(out)
+
+fn _put_mask(store: ChunkStore, mask: [i64], w: i64, h: i64) -> Result<text, MediaError>:
+    if mask.len() == 0:
+        return Ok("")
+    store.put_plane(mask, w, h)
+
+fn _get_mask(store: ChunkStore, name: text, w: i64, h: i64) -> Result<[i64], MediaError>:
+    if name == "":
+        return Ok([])
+    store.get_plane(name, w, h)
+
+fn _put_mesh(store: ChunkStore, a: MeshAsset) -> Result<text, MediaError>:
+    match mesh_to_obj(a.mesh, a.id):
+        case Err(e): Err(media_error(MediaErrorKind.Io, obj_error_text(e)))
+        case Ok(obj): store.put_text(obj)
+
+fn _get_mesh(store: ChunkStore, r: Record) -> Result<MeshAsset, MediaError>:
+    val obj = store.get_text(r.t("data")?)?
+    match mesh_from_obj(obj):
+        case Err(e): Err(corrupt(obj_error_text(e)))
+        case Ok(m): Ok(MeshAsset(id: r.t("id")?, mesh: m.mesh))
+
+pub fn encode_state(store: ChunkStore, p: MediaProject) -> Result<text, MediaError>:
+    val w = p.canvas.width.to_i64()
+    val h = p.canvas.height.to_i64()
+    var out = record_line([("k", _t("project")), ("name", _t(p.name)), ("revision", _i(p.revision)),
+        ("fps_num", _i(p.fps_num)), ("fps_den", _i(p.fps_den)), ("sample_rate", _i(p.sample_rate)),
+        ("duration_frames", _i(p.duration_frames)), ("width", _i(w)), ("height", _i(h)),
+        ("active", _i(p.canvas.active_layer_id)), ("next_layer", _i(p.canvas.next_layer_id))])
+    for g in p.canvas.groups:
+        out = out + record_line([("k", _t("group")), ("group_id", _i(g.group_id)), ("name", _t(g.name)), ("opacity", _f(g.opacity)), ("visible", _b(g.visible))])
+    for l in p.canvas.layers:
+        var id = ""
+        for r in p.layers:
+            if r.layer_id == l.layer_id:
+                id = r.id
+        val pixels = store.put_plane(l.pixels, w, h)?
+        val mask = _put_mask(store, l.mask, w, h)?
+        out = out + record_line([("k", _t("layer")), ("id", _t(id)), ("layer_id", _i(l.layer_id)), ("name", _t(l.name)),
+            ("opacity", _f(l.opacity)), ("visible", _b(l.visible)), ("locked", _b(l.locked)), ("group", _i(l.group_id)),
+            ("pixels", _t(pixels)), ("mask", _t(mask))])
+    for id in p.locked:
+        out = out + record_line([("k", _t("lock")), ("id", _t(id))])
+    out = out + _curve_lines(p.curves)
+    for t in p.timeline.tracks:
+        out = out + record_line([("k", _t("track")), ("name", _t(t.name))])
+        for c in t.clips:
+            out = out + record_line([("k", _t("clip"))] + _clip_fields(c))
+    out = out + _audio_lines(p.audio)
+    for a in p.meshes:
+        val data = _put_mesh(store, a)?
+        out = out + record_line([("k", _t("mesh")), ("id", _t(a.id)), ("data", _t(data))])
+    Ok(out)
+
+pub fn decode_state(store: ChunkStore, content: text) -> Result<MediaProject, MediaError>:
+    val records = records_of(content)?
+    if records.len() == 0 or records[0].t("k")? != "project":
+        return Err(corrupt("the state chunk has no project record"))
+    val head = records[0]
+    val w = head.i("width")?
+    val h = head.i("height")?
+    var p = match project_new(ProjectSettings(name: head.t("name")?, width: w, height: h, fps_num: head.i("fps_num")?,
+            fps_den: head.i("fps_den")?, sample_rate: head.i("sample_rate")?, duration_frames: head.i("duration_frames")?)):
+        case Err(e): return Err(corrupt(e.detail))
+        case Ok(x): x
+    p.revision = head.i("revision")?
+    # The empty document supplies the layer defaults for this canvas size
+    val blank = p.canvas.layers[0]
+    var layers: [DrawingLayer] = []
+    var refs: [LayerRef] = []
+    var groups: [LayerGroup] = []
+    var tracks: [Track] = []
+    var clips: [(i64, Clip)] = []
+    var n = 1
+    while n < records.len():
+        val r = records[n]
+        val kind = r.t("k")?
+        if kind == "layer":
+            var l = blank
+            l.layer_id = r.i("layer_id")?
+            l.name = r.t("name")?
+            l.pixels = store.get_plane(r.t("pixels")?, w, h)?
+            l.group_id = r.i("group")?
+            val mask = _get_mask(store, r.t("mask")?, w, h)?
+            layers.push(l.with_opacity(r.f("opacity")?).with_visibility(r.b("visible")?).with_locked(r.b("locked")?).with_mask(mask))
+            refs.push(LayerRef(id: r.t("id")?, layer_id: l.layer_id))
+        elif kind == "group":
+            groups.push(LayerGroup(group_id: r.i("group_id")?, name: r.t("name")?, opacity: r.f("opacity")?, visible: r.b("visible")?))
+        elif kind == "lock":
+            p.locked.push(r.t("id")?)
+        elif kind == "curve" or kind == "key":
+            p.curves = _with_curve_record(p.curves, r)?
+        elif kind == "track":
+            tracks.push(Track(name: r.t("name")?, clips: []))
+        elif kind == "clip":
+            clips.push((tracks.len() - 1, _clip_of(r)?))
+        elif kind == "audio":
+            p.audio.push(_audio_of(r)?)
+        elif kind == "mesh":
+            p.meshes.push(_get_mesh(store, r)?)
+        else:
+            return Err(corrupt("unknown record '{kind}'"))
+        n = n + 1
+    if layers.len() == 0:
+        return Err(corrupt("the canvas has no layers"))
+    p.canvas.layers = layers
+    p.canvas.groups = groups
+    p.canvas.active_layer_id = head.i("active")?
+    p.canvas.next_layer_id = head.i("next_layer")?
+    p.layers = refs
+    # Inserting through the timeline owner rejects overlaps and bad ranges
+    var timeline = Timeline(fps_num: p.fps_num, fps_den: p.fps_den, tracks: tracks)
+    for c in clips:
+        match timeline_apply(timeline, edit_insert(c.0, c.1)):
+            case Err(e): return Err(corrupt(e.message()))
+            case Ok(next): timeline = next
+    p.timeline = timeline
+    Ok(p)
+
+fn _look_fields(store: ChunkStore, tag: text, l: LayerLook, w: i64, h: i64) -> Result<[(text, SdnValue)], MediaError>:
+    val mask = _put_mask(store, l.mask, w, h)?
+    Ok([(tag + "_opacity", _f(l.opacity)), (tag + "_visible", _b(l.visible)), (tag + "_mask", _t(mask))])
+
+fn _look_of(store: ChunkStore, tag: text, r: Record, w: i64, h: i64) -> Result<LayerLook, MediaError>:
+    val mask = _get_mask(store, r.t(tag + "_mask")?, w, h)?
+    Ok(LayerLook(opacity: r.f(tag + "_opacity")?, visible: r.b(tag + "_visible")?, mask: mask))
+
+fn _encode_delta(store: ChunkStore, d: MediaDelta, w: i64, h: i64) -> Result<text, MediaError>:
+    match d:
+        case Nothing: Ok("")
+        case Raster(patch):
+            val r = patch.rect
+            val before = store.put_plane(patch.before, r.width, r.height)?
+            val after = store.put_plane(patch.after, r.width, r.height)?
+            Ok(record_line([("k", _t("raster")), ("layer_id", _i(patch.layer_id)), ("x", _i(r.x)), ("y", _i(r.y)),
+                ("width", _i(r.width)), ("height", _i(r.height)), ("before", _t(before)), ("after", _t(after))]))
+        case Look(id, before, after):
+            val a = _look_fields(store, "before", before, w, h)?
+            val b = _look_fields(store, "after", after, w, h)?
+            Ok(record_line([("k", _t("look")), ("layer_id", _i(id))] + a + b))
+        case AddLayer(r): Ok(record_line([("k", _t("add_layer")), ("id", _t(r.id)), ("layer_id", _i(r.layer_id))]))
+        case RemoveLayer(r): Ok(record_line([("k", _t("remove_layer")), ("id", _t(r.id)), ("layer_id", _i(r.layer_id))]))
+        case Clips(edit):
+            var out = record_line([("k", _t("clips")), ("name", _t(edit.name))])
+            for op in edit.ops:
+                out = out + record_line([("k", _t("clip_op")), ("kind", _t(op.kind)), ("track", _i(op.track)),
+                    ("from_frame", _i(op.from_frame)), ("delta", _i(op.delta))] + _clip_fields(op.clip))
+            Ok(out)
+        case Curves(before, after):
+            Ok(record_line([("k", _t("curves_before"))]) + _curve_lines(before) + record_line([("k", _t("curves_after"))]) + _curve_lines(after))
+        case Audio(before, after):
+            Ok(record_line([("k", _t("audio_before"))]) + _audio_lines(before) + record_line([("k", _t("audio_after"))]) + _audio_lines(after))
+        case AddMesh(a):
+            val data = _put_mesh(store, a)?
+            Ok(record_line([("k", _t("add_mesh")), ("id", _t(a.id)), ("data", _t(data))]))
+        case RemoveMesh(a):
+            val data = _put_mesh(store, a)?
+            Ok(record_line([("k", _t("remove_mesh")), ("id", _t(a.id)), ("data", _t(data))]))
+        case Mesh(id, command): Ok(record_line([("k", _t("mesh_edit")), ("id", _t(id)), ("command", _t(mesh_edit_encode(command)))]))
+
+pub fn encode_deltas(store: ChunkStore, deltas: [MediaDelta], w: i64, h: i64) -> Result<text, MediaError>:
+    var out = ""
+    for d in deltas:
+        out = out + _encode_delta(store, d, w, h)?
+    Ok(out)
+
+pub fn decode_deltas(store: ChunkStore, content: text, w: i64, h: i64) -> Result<[MediaDelta], MediaError>:
+    val records = records_of(content)?
+    var out: [MediaDelta] = []
+    var n = 0
+    while n < records.len():
+        val r = records[n]
+        val kind = r.t("k")?
+        n = n + 1
+        if kind == "raster":
+            val rect = PixelRect(x: r.i("x")?, y: r.i("y")?, width: r.i("width")?, height: r.i("height")?)
+            if rect.x < 0 or rect.y < 0 or rect.width < 1 or rect.height < 1 or rect.x + rect.width > w or rect.y + rect.height > h:
+                return Err(corrupt("a stored patch lies outside the canvas"))
+            val before = store.get_plane(r.t("before")?, rect.width, rect.height)?
+            val after = store.get_plane(r.t("after")?, rect.width, rect.height)?
+            out.push(MediaDelta.Raster(patch: RasterPatch(layer_id: r.i("layer_id")?, rect: rect, before: before, after: after)))
+        elif kind == "look":
+            val before = _look_of(store, "before", r, w, h)?
+            val after = _look_of(store, "after", r, w, h)?
+            out.push(MediaDelta.Look(layer_id: r.i("layer_id")?, before: before, after: after))
+        elif kind == "add_layer":
+            out.push(MediaDelta.AddLayer(ref: LayerRef(id: r.t("id")?, layer_id: r.i("layer_id")?)))
+        elif kind == "remove_layer":
+            out.push(MediaDelta.RemoveLayer(ref: LayerRef(id: r.t("id")?, layer_id: r.i("layer_id")?)))
+        elif kind == "add_mesh":
+            out.push(MediaDelta.AddMesh(asset: _get_mesh(store, r)?))
+        elif kind == "remove_mesh":
+            out.push(MediaDelta.RemoveMesh(asset: _get_mesh(store, r)?))
+        elif kind == "mesh_edit":
+            match mesh_edit_decode(r.t("command")?):
+                case Err(e): return Err(corrupt(e))
+                case Ok(command): out.push(MediaDelta.Mesh(id: r.t("id")?, command: command))
+        elif kind == "clips":
+            var ops: [TimelineOp] = []
+            while n < records.len() and records[n].t("k")? == "clip_op":
+                val o = records[n]
+                ops.push(TimelineOp(kind: o.t("kind")?, track: o.i("track")?, clip: _clip_of(o)?, from_frame: o.i("from_frame")?, delta: o.i("delta")?))
+                n = n + 1
+            out.push(MediaDelta.Clips(edit: TimelineEdit(name: r.t("name")?, ops: ops)))
+        elif kind == "curves_before":
+            var sides: [[Curve]] = [[], []]
+            var side = 0
+            while n < records.len():
+                val k = records[n].t("k")?
+                if k == "curves_after" and side == 0:
+                    side = 1
+                elif k == "curve" or k == "key":
+                    sides[side] = _with_curve_record(sides[side], records[n])?
+                else:
+                    break
+                n = n + 1
+            out.push(MediaDelta.Curves(before: sides[0], after: sides[1]))
+        elif kind == "audio_before":
+            var sides: [[AudioTrack]] = [[], []]
+            var side = 0
+            while n < records.len():
+                val k = records[n].t("k")?
+                if k == "audio_after" and side == 0:
+                    side = 1
+                elif k == "audio":
+                    sides[side] = sides[side].push(_audio_of(records[n])?)
+                else:
+                    break
+                n = n + 1
+            out.push(MediaDelta.Audio(before: sides[0], after: sides[1]))
+        else:
+            return Err(corrupt("unknown change '{kind}'"))
+    Ok(out)
