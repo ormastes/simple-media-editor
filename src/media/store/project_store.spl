@@ -13,7 +13,7 @@ use std.common.sdn.value.{SdnValue}
 use std.nogc_sync_mut.io.dir_ops.{dir_list}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes_durable, file_read_regular_no_follow_bounded_bytes, file_lock, file_unlock}
 use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_exists, file_delete, is_file}
-use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+use src.media.core.error.{MediaError, MediaErrorKind, io_error, media_error}
 use src.media.core.project.{MediaProject}
 use src.media.core.session.{MediaSession, Commit}
 use src.media.protocol.service.{MediaService, Receipt}
@@ -36,40 +36,42 @@ pub class ProjectStore:
     chunks: ChunkStore
     saved_revision: i64
 
-fn _io(detail: text) -> MediaError:
-    media_error(MediaErrorKind.Io, detail)
+# An open project: its folder and its editing service
+pub struct OpenProject:
+    store: ProjectStore
+    service: MediaService
 
 impl ProjectStore:
     static fn _locked(dir: text) -> Result<ProjectStore, MediaError>:
         val lock = file_lock(dir + "/project.lock", 2)
         if lock < 0:
-            return Err(_io("another process is editing {dir}"))
+            return Err(io_error("another process is editing {dir}"))
         Ok(ProjectStore(dir: dir, lock: lock, chunks: ChunkStore.at(dir), saved_revision: -1))
 
-    static fn create(dir: text, project: MediaProject) -> Result<(ProjectStore, MediaService), MediaError>:
+    static fn create(dir: text, project: MediaProject) -> Result<OpenProject, MediaError>:
         """Start a project in a folder that holds none."""
         if is_file(dir + "/project.sdn"):
-            return Err(_io("{dir} already holds a project"))
+            return Err(io_error("{dir} already holds a project"))
         if not dir_exists(dir + "/chunks") and not dir_create_all(dir + "/chunks"):
-            return Err(_io("cannot create {dir}"))
+            return Err(io_error("cannot create {dir}"))
         var store = ProjectStore._locked(dir)?
         var service = MediaService.open(project)
         match store.save(service, SaveStop.Never):
             case Err(e):
                 store.close()
                 Err(e)
-            case Ok(_): Ok((store, service))
+            case Ok(_): Ok(OpenProject(store: store, service: service))
 
-    static fn open(dir: text) -> Result<(ProjectStore, MediaService), MediaError>:
+    static fn open(dir: text) -> Result<OpenProject, MediaError>:
         """Open the last published revision with its undo history and receipts."""
         if not is_file(dir + "/project.sdn"):
-            return Err(_io("{dir} holds no project"))
+            return Err(io_error("{dir} holds no project"))
         var store = ProjectStore._locked(dir)?
         match store._load():
             case Err(e):
                 store.close()
                 Err(e)
-            case Ok(service): Ok((store, service))
+            case Ok(service): Ok(OpenProject(store: store, service: service))
 
     me close():
         """Release the project for other processes."""
@@ -129,7 +131,7 @@ impl ProjectStore:
     me save(service: MediaService, stop: SaveStop) -> Result<bool, MediaError>:
         """Publish the current revision. False when a test stopped it early."""
         if self.lock < 0:
-            return Err(_io("the project is closed"))
+            return Err(io_error("the project is closed"))
         val session = service.session
         val p = session.project
         val w = p.canvas.width.to_i64()
@@ -156,7 +158,7 @@ impl ProjectStore:
             ("name", SdnValue.String(p.name)), ("revision", SdnValue.Int(p.revision)), ("state", SdnValue.String(state)),
             ("history", SdnValue.String(history)), ("receipts", SdnValue.String(receipts))])
         if not file_atomic_write_bytes_durable(self.dir + "/project.sdn", root.bytes()):
-            return Err(_io("cannot replace {self.dir}/project.sdn"))
+            return Err(io_error("cannot replace {self.dir}/project.sdn"))
         self.saved_revision = p.revision
         if val SaveStop.BeforeCollect = stop:
             return Ok(false)

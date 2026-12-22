@@ -115,7 +115,10 @@ impl MediaProject:
 
     fn sample_at(frame: i64) -> i64:
         """First audio sample of a frame (exact rational floor)."""
-        frame_to_audio_sample(frame, self.fps_num, self.fps_den, self.sample_rate) ?? 0
+        # Not `?? 0`: compiled code returns a pointer for `Result ?? value`
+        match frame_to_audio_sample(frame, self.fps_num, self.fps_den, self.sample_rate):
+            case Ok(n): n
+            case Err(_): 0
 
     fn contains_frame(frame: i64) -> bool:
         frame >= 0 and frame < self.duration_frames

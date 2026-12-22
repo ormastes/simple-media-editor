@@ -1,0 +1,205 @@
+# The editor window's behaviour without a window: input in, session edits out.
+#
+# Every change goes through MediaSession.perform, the same path that scripts
+# use, and one pointer gesture makes one commit.
+
+use std.common.drawing.raster_edit.{StrokeSpec}
+use std.common.drawing.raster_stamp.{StampPoint}
+use std.common.ui.key_code.{CANON_ESCAPE, CANON_LEFT, CANON_RIGHT, CANON_S, CANON_Y, CANON_Z}
+use src.media.core.edit.{MediaEdit}
+use src.media.core.error.{MediaError}
+use src.media.core.project.{MediaProject}
+use src.media.gui.editor_view.{EditorView, Tool, stage_rect, time_rect, editor_view_fit, editor_view_zoom, editor_widgets, canvas_x, canvas_y, frame_at_x}
+use src.media.protocol.service.{MediaService}
+
+pub val MOD_SHIFT: i64 = 1
+pub val MOD_CTRL: i64 = 2
+
+# What the pointer is doing between press and release
+pub enum Gesture:
+    Idle
+    Stroke
+    Panning(x: f64, y: f64)
+    Scrubbing
+
+pub class EditorApp:
+    service: MediaService
+    view: EditorView
+    gesture: Gesture
+    samples: [StampPoint]
+    # Set for the host, which owns files: "", "save" or "export-png"
+    request: text
+
+impl EditorApp:
+    static fn open(service: MediaService, width: i64, height: i64) -> EditorApp:
+        val p = service.session.project
+        val view = EditorView(width: width, height: height, tool: Tool.Brush, layer: p.layers[p.layers.len() - 1].id,
+            color: 255, radius: 6.0, frame: 0, zoom: 1.0, origin_x: 0.0, origin_y: 0.0, status: "Ready")
+        EditorApp(service: service, view: editor_view_fit(view, p), gesture: Gesture.Idle, samples: [], request: "")
+
+    fn project() -> MediaProject:
+        self.service.session.project
+
+    fn stroke_spec() -> StrokeSpec:
+        """The brush that the next stroke uses."""
+        val erase = match self.view.tool:
+            case Eraser: true
+            case _: false
+        val spacing = self.view.radius / 4.0
+        StrokeSpec(radius_px: self.view.radius, hardness: 0.8, opacity: 1.0, spacing_px: if spacing < 0.5: 0.5 else: spacing,
+            pressure_size: false, pressure_opacity: false, square: false, erase: erase, color: self.view.color)
+
+    me _perform(edits: [MediaEdit], done: text):
+        match self.service.session.perform(edits):
+            case Ok(_): self.view.status = done
+            case Err(e): self.view.status = e.message()
+
+    me resize(width: i64, height: i64):
+        self.view.width = if width < 640: 640 else: width
+        self.view.height = if height < 320: 320 else: height
+        self.view = editor_view_fit(self.view, self.project())
+
+    me pointer_down(x: f64, y: f64):
+        val px = x.to_i64()
+        val py = y.to_i64()
+        if stage_rect(self.view).contains(px, py):
+            match self.view.tool:
+                case Pan: self.gesture = Gesture.Panning(x: x, y: y)
+                case _:
+                    self.gesture = Gesture.Stroke
+                    self.samples = [self._sample(x, y)]
+            return
+        if time_rect(self.view).contains(px, py):
+            self.gesture = Gesture.Scrubbing
+            self.view.frame = frame_at_x(self.view, self.project(), px)
+            return
+        for w in editor_widgets(self.view, self.project()):
+            if w.rect.contains(px, py):
+                self.act(w.action)
+                return
+
+    fn _sample(x: f64, y: f64) -> StampPoint:
+        StampPoint(x: canvas_x(self.view, x), y: canvas_y(self.view, y), pressure: 1.0)
+
+    me pointer_move(x: f64, y: f64):
+        match self.gesture:
+            case Idle: pass_dn
+            case Stroke: self.samples.push(self._sample(x, y))
+            case Panning(x0, y0):
+                self.view.origin_x = self.view.origin_x + x - x0
+                self.view.origin_y = self.view.origin_y + y - y0
+                self.gesture = Gesture.Panning(x: x, y: y)
+            case Scrubbing: self.view.frame = frame_at_x(self.view, self.project(), x.to_i64())
+
+    me pointer_up(x: f64, y: f64):
+        val ended = self.gesture
+        self.gesture = Gesture.Idle
+        match ended:
+            case Stroke:
+                val samples = self.samples
+                self.samples = []
+                self._perform([MediaEdit.PaintStroke(id: self.view.layer, spec: self.stroke_spec(), samples: samples)], "Stroke on {self.view.layer}")
+            case _: pass_dn
+
+    me wheel(x: f64, y: f64, lines: f64):
+        if stage_rect(self.view).contains(x.to_i64(), y.to_i64()) and lines != 0.0:
+            self.view = editor_view_zoom(self.view, if lines > 0.0: 1.25 else: 0.8, x, y)
+
+    me key(code: i64, mods: i64):
+        """A canonical key code with modifier bits."""
+        val ctrl = (mods & MOD_CTRL) != 0
+        if code == CANON_ESCAPE:
+            # Nothing was committed yet, so dropping the samples cancels the stroke
+            self.gesture = Gesture.Idle
+            self.samples = []
+            self.view.status = "Cancelled"
+        elif ctrl and code == CANON_Z:
+            self.act(if (mods & MOD_SHIFT) != 0: "redo" else: "undo")
+        elif ctrl and code == CANON_Y:
+            self.act("redo")
+        elif ctrl and code == CANON_S:
+            self.act("save")
+        elif code == CANON_LEFT:
+            self._seek(self.view.frame - 1)
+        elif code == CANON_RIGHT:
+            self._seek(self.view.frame + 1)
+
+    me typed(ch: text):
+        """A character without Ctrl."""
+        match ch:
+            case "b": self.act("tool:brush")
+            case "e": self.act("tool:eraser")
+            case "h": self.act("tool:pan")
+            case "[": self.act("size-")
+            case "]": self.act("size+")
+            case "0": self.act("fit")
+            case _: pass_dn
+
+    me _seek(frame: i64):
+        if self.project().contains_frame(frame):
+            self.view.frame = frame
+
+    me _history(redo: bool):
+        val session = self.service.session
+        val stack = if redo: session.undone else: session.done
+        if stack.len() == 0:
+            self.view.status = if redo: "Nothing to redo" else: "Nothing to undo"
+            return
+        val id = stack[stack.len() - 1].id
+        val r = if redo: session.redo(session.project.revision, id) else: session.undo(session.project.revision, id)
+        match r:
+            case Err(e): self.view.status = e.message()
+            case Ok(_):
+                self.view.status = if redo: "Redone" else: "Undone"
+                if self.project().layer(self.view.layer).is_none():
+                    val layers = self.project().layers
+                    self.view.layer = layers[layers.len() - 1].id
+
+    me _step_opacity(by: f64):
+        if val Some(l) = self.project().layer(self.view.layer):
+            val wanted = ((l.opacity + by) * 10.0 + 0.5).floor() / 10.0
+            val value = if wanted < 0.0: 0.0 elif wanted > 1.0: 1.0 else: wanted
+            if value != l.opacity:
+                self._perform([MediaEdit.LayerOpacity(id: self.view.layer, value: value)], "Opacity {value}")
+
+    me _add_layer():
+        var n = self.project().layers.len()
+        while self.project().layer("L-{n}").is_some():
+            n = n + 1
+        self._perform([MediaEdit.LayerAdd(id: "L-{n}")], "Added L-{n}")
+        if self.project().layer("L-{n}").is_some():
+            self.view.layer = "L-{n}"
+
+    me act(action: text):
+        """Perform a button or shortcut."""
+        val at = action.index_of(":") ?? -1
+        val value = if at >= 0: action.substring(at + 1, action.len()) else: ""
+        if action == "tool:brush":
+            self.view.tool = Tool.Brush
+        elif action == "tool:eraser":
+            self.view.tool = Tool.Eraser
+        elif action == "tool:pan":
+            self.view.tool = Tool.Pan
+        elif action == "size-":
+            self.view.radius = if self.view.radius <= 1.0: 0.5 else: (self.view.radius * 0.8).floor()
+        elif action == "size+":
+            self.view.radius = if self.view.radius >= 400.0: 500.0 else: (self.view.radius * 1.25).floor() + 1.0
+        elif action == "undo" or action == "redo":
+            self._history(action == "redo")
+        elif action == "fit":
+            self.view = editor_view_fit(self.view, self.project())
+        elif action == "save" or action == "export-png":
+            self.request = action
+        elif action == "layer-add":
+            self._add_layer()
+        elif action == "opacity-":
+            self._step_opacity(-0.1)
+        elif action == "opacity+":
+            self._step_opacity(0.1)
+        elif action.starts_with("color:"):
+            self.view.color = value.parse_i64() ?? 255
+        elif action.starts_with("layer:"):
+            self.view.layer = value
+        elif action.starts_with("visible:"):
+            if val Some(l) = self.project().layer(value):
+                self._perform([MediaEdit.LayerVisible(id: value, visible: not l.visible)], "Toggled {value}")

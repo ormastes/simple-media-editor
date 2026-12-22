@@ -1,0 +1,113 @@
+# The window: moves events into EditorApp and its picture onto the screen.
+
+use std.common.ui.key_code.{winit_keycode_to_canon}
+use std.nogc_sync_mut.time_prim.{thread_sleep}
+use std.nogc_sync_mut.ui.gui_renderer.{GuiRenderer, GuiWindowEvent, GUI_EVT_NONE, GUI_EVT_CLOSE, GUI_EVT_RESIZED, GUI_EVT_KEYBOARD, GUI_EVT_TEXT_INPUT, GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_MOVED, GUI_EVT_MOUSE_WHEEL}
+use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+use src.media.export.deliver.{export_png}
+use src.media.export.frame.{FrameSource, render_frame}
+use src.media.export.output_file.{write_new_file}
+use src.media.gui.editor_app.{EditorApp}
+use src.media.gui.editor_draw.{Surface, draw_editor}
+use src.media.store.project_store.{ProjectStore, SaveStop}
+use std.common.image.png_encode.{encode_argb_to_png}
+
+pub class EditorHost:
+    app: EditorApp
+    store: ProjectStore
+    sources: FrameSource
+    # The rendered frame, kept until the revision or the frame changes
+    picture: [i64]
+    picture_key: text
+    # A wheel event has no position of its own
+    pointer_x: f64
+    pointer_y: f64
+
+impl EditorHost:
+    static fn open(app: EditorApp, store: ProjectStore) -> EditorHost:
+        EditorHost(app: app, store: store, sources: FrameSource.at(store.dir), picture: [], picture_key: "", pointer_x: 0.0, pointer_y: 0.0)
+
+    me draw() -> Surface:
+        val p = self.app.project()
+        val key = "{p.revision}/{self.app.view.frame}"
+        if key != self.picture_key:
+            match render_frame(p, self.sources, self.app.view.frame):
+                case Ok(words): self.picture = words
+                case Err(e):
+                    self.picture = [0; p.canvas.width.to_i64() * p.canvas.height.to_i64()]
+                    self.app.view.status = e.message()
+            self.picture_key = key
+        draw_editor(self.app, self.picture)
+
+    me save() -> bool:
+        match self.store.save(self.app.service, SaveStop.Never):
+            case Ok(_):
+                self.app.view.status = "Saved revision {self.app.project().revision}"
+                true
+            case Err(e):
+                self.app.view.status = e.message()
+                false
+
+    me run_requests():
+        """Do the file work that a button asked for."""
+        val request = self.app.request
+        self.app.request = ""
+        if request == "save":
+            self.save()
+        elif request == "export-png":
+            val p = self.app.project()
+            val path = "{self.store.dir}/frame-{self.app.view.frame}-r{p.revision}.png"
+            match export_png(p, self.sources, self.app.view.frame, path):
+                case Ok(_): self.app.view.status = "Wrote {path}"
+                case Err(e): self.app.view.status = e.message()
+
+    me input(ev: GuiWindowEvent):
+        """Feed one window event to the editor."""
+        if ev.kind == GUI_EVT_MOUSE_BUTTON and ev.btn == 0:
+            if ev.pressed:
+                self.app.pointer_down(ev.x, ev.y)
+            else:
+                self.app.pointer_up(ev.x, ev.y)
+        elif ev.kind == GUI_EVT_MOUSE_MOVED:
+            self.pointer_x = ev.x
+            self.pointer_y = ev.y
+            self.app.pointer_move(ev.x, ev.y)
+        elif ev.kind == GUI_EVT_MOUSE_WHEEL:
+            self.app.wheel(self.pointer_x, self.pointer_y, ev.y)
+        elif ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
+            self.app.key(winit_keycode_to_canon(ev.keycode), ev.mods)
+        elif ev.kind == GUI_EVT_TEXT_INPUT:
+            self.app.typed(ev.text_ch)
+        elif ev.kind == GUI_EVT_RESIZED:
+            self.app.resize(ev.x.to_i64(), ev.y.to_i64())
+
+pub fn capture_editor(host: EditorHost, path: text) -> Result<bool, MediaError>:
+    """Write the window's picture to a PNG without opening a window."""
+    val s = host.draw()
+    write_new_file(path, encode_argb_to_png(s.pixels, s.width.to_i32(), s.height.to_i32()))
+
+pub fn run_editor(host: EditorHost) -> Result<bool, MediaError>:
+    """Run until the window closes. Closing saves; a failed save keeps it open."""
+    val v = host.app.view
+    val renderer = match GuiRenderer.create("auto", v.width.to_i32(), v.height.to_i32(), "Simple Media Editor - {host.app.project().name}"):
+        case None: return Err(media_error(MediaErrorKind.Io, "no window: a display and the spl_winit library are required (see README)"))
+        case Some(r): r
+    var running = true
+    var dirty = true
+    while running and renderer.is_open():
+        var ev = renderer.poll_event()
+        while ev.kind != GUI_EVT_NONE:
+            if ev.kind == GUI_EVT_CLOSE:
+                running = not host.save()
+            else:
+                host.input(ev)
+            dirty = true
+            ev = renderer.poll_event()
+        host.run_requests()
+        if dirty and running:
+            val s = host.draw()
+            renderer.present_argb_u32(s.width, s.height, s.pixels)
+            dirty = false
+        thread_sleep(8)
+    renderer.close()
+    Ok(true)

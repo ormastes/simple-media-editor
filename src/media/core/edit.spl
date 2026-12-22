@@ -240,7 +240,7 @@ pub fn edit_prepare(p: MediaProject, e: MediaEdit) -> Result<MediaDelta, MediaEr
         case AudioAdd(id, source):
             if p.audio_track(id).is_some():
                 return Err(media_error(MediaErrorKind.DuplicateId, "audio track '{id}' exists"))
-            Ok(MediaDelta.Audio(before: p.audio, after: p.audio.push(AudioTrack(id: id, gain_db: 0.0, source: source))))
+            Ok(MediaDelta.Audio(before: p.audio, after: p.audio + [AudioTrack(id: id, gain_db: 0.0, source: source)]))
         case AudioGain(id, db):
             if p.audio_track(id).is_none():
                 return Err(_unknown("audio track", id))
@@ -310,7 +310,7 @@ pub fn delta_apply(p: MediaProject, d: MediaDelta) -> Result<MediaProject, Media
             var canvas = p.canvas
             canvas.next_layer_id = r.layer_id
             canvas = canvas.add_layer(r.id)
-            Ok(_with(p, canvas, p.layers.push(r)))
+            Ok(_with(p, canvas, p.layers + [r]))
         case RemoveLayer(r):
             var kept: [DrawingLayer] = []
             for l in p.canvas.layers:
@@ -342,7 +342,7 @@ pub fn delta_apply(p: MediaProject, d: MediaDelta) -> Result<MediaProject, Media
             Ok(next)
         case AddMesh(a):
             var next = p
-            next.meshes = p.meshes.push(a)
+            next.meshes = p.meshes + [a]
             Ok(next)
         case RemoveMesh(a):
             var kept: [MeshAsset] = []

@@ -59,7 +59,7 @@ fn _audio_of(r: Record) -> Result<AudioTrack, MediaError>:
 
 fn _with_curve_record(curves: [Curve], r: Record) -> Result<[Curve], MediaError>:
     if r.t("k")? == "curve":
-        return Ok(curves.push(Curve(id: r.t("id")?, property: r.t("property")?, keys: [])))
+        return Ok(curves + [Curve(id: r.t("id")?, property: r.t("property")?, keys: [])])
     val n = curves.len()
     if n == 0:
         return Err(corrupt("a key has no curve"))
@@ -68,7 +68,7 @@ fn _with_curve_record(curves: [Curve], r: Record) -> Result<[Curve], MediaError>
     var out: [Curve] = []
     for c in curves:
         out.push(c)
-    out[n - 1] = Curve(id: last.id, property: last.property, keys: last.keys.push(key))
+    out[n - 1] = Curve(id: last.id, property: last.property, keys: last.keys + [key])
     Ok(out)
 
 fn _put_mask(store: ChunkStore, mask: [i64], w: i64, h: i64) -> Result<text, MediaError>:
@@ -295,7 +295,7 @@ pub fn decode_deltas(store: ChunkStore, content: text, w: i64, h: i64) -> Result
                 if k == "audio_after" and side == 0:
                     side = 1
                 elif k == "audio":
-                    sides[side] = sides[side].push(_audio_of(records[n])?)
+                    sides[side] = sides[side] + [_audio_of(records[n])?]
                 else:
                     break
                 n = n + 1

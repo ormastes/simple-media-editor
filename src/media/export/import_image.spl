@@ -1,0 +1,34 @@
+# Reads an image file into canvas-sized RGBA words.
+
+use std.common.drawing.pixel.{argb_u32_to_rgba_words}
+use std.common.image.image_decode.{decode_image_to_argb_bounded, image_signature_valid}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+use src.media.core.project.{MAX_CANVAS_PIXELS}
+
+val MAX_IMAGE_BYTES: i64 = 268435456
+
+pub fn image_words(path: text, width: i64, height: i64) -> Result<[i64], MediaError>:
+    """Decode by content. The image sits at the top left; the canvas crops the
+    rest, and uncovered pixels are transparent."""
+    val bytes = match file_read_regular_no_follow_bounded_bytes(path, MAX_IMAGE_BYTES):
+        case Err(e): return Err(media_error(MediaErrorKind.Io, "cannot read {path}"))
+        case Ok(b): b
+    for format in ["png", "jpeg", "webp", "gif", "bmp", "qoi", "pnm", "dng"]:
+        if image_signature_valid(format, bytes):
+            match decode_image_to_argb_bounded(format, bytes, MAX_CANVAS_PIXELS):
+                case Err(e): return Err(media_error(MediaErrorKind.Corrupt, "{path}: {e}"))
+                case Ok(image):
+                    val source = argb_u32_to_rgba_words(image.pixels)
+                    val iw = image.width.to_i64()
+                    val ih = image.height.to_i64()
+                    var out: [i64] = [0; width * height]
+                    var y: i64 = 0
+                    while y < height and y < ih:
+                        var x: i64 = 0
+                        while x < width and x < iw:
+                            out[y * width + x] = source[y * iw + x]
+                            x = x + 1
+                        y = y + 1
+                    return Ok(out)
+    Err(media_error(MediaErrorKind.Unsupported, "{path} is not an image this editor reads"))

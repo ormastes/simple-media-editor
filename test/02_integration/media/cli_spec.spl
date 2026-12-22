@@ -1,0 +1,85 @@
+"""
+## Purpose and audience
+The command line does one job per call, refuses bad usage, and survives
+hostile input. Audience: people and agents that script the editor.
+## Operator workflow
+simple test test/02_integration/media/cli_spec.spl
+## Verification guidance and troubleshooting
+Commands run in this process through cli_execute; each opens the project from
+disk again, as separate calls would.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_exists, file_exists, file_write_bytes}
+use src.media.cli.{CliError, cli_execute}
+use src.media.core.project.{ProjectSettings, project_new}
+use src.media.protocol.service.{MediaService}
+use src.media.store.project_store.{OpenProject, ProjectStore}
+
+fn fresh(name: text) -> text:
+    val dir = "build/test/" + name
+    if dir_exists(dir):
+        dir_remove_all(dir)
+    dir_create_all(dir)
+    dir
+
+fn run(args: [text]) -> text:
+    match cli_execute(args):
+        case Ok(line): line
+        case Err(Usage(detail)): "usage: {detail}"
+        case Err(Failed(e)): e.code()
+
+fn revision(dir: text) -> i64:
+    val open: OpenProject = ProjectStore.open(dir).unwrap()
+    val store: ProjectStore = open.store
+    val n = open.service.session.project.revision
+    store.close()
+    n
+
+val HEAD = "{\"v\":1,\"project\":\"c\",\"base\":0,"
+val PLAN = HEAD + "\"op\":\"media.plan\",\"request\":\"p\",\"edits\":[{\"op\":\"layer.add\",\"id\":\"L-x\"}]}"
+val APPLY = HEAD + "\"op\":\"media.apply\",\"request\":\"a\",\"plan\":\"p-p\"}"
+
+describe "one project over several commands":
+    it "creates, edits, exports and refuses to overwrite":
+        val dir = fresh("cli")
+        val p = dir + "/p"
+        expect(run(["create", "--project", p, "--name", "c", "--width", "4", "--height", "4"])).to_equal("Created {p}")
+        expect(run(["create", "--project", p, "--name", "c", "--width", "4", "--height", "4"])).to_equal("Io")
+        file_write_bytes(dir + "/r.jsonl", (PLAN + "\n\n" + APPLY + "\n").bytes())
+        expect(run(["run", "--project", p, "--input", dir + "/r.jsonl"])).to_equal("")
+        expect(revision(p)).to_equal(1)
+        # The same file again changes nothing: apply returns its stored reply
+        run(["run", "--project", p, "--input", dir + "/r.jsonl"])
+        expect(revision(p)).to_equal(1)
+        expect(run(["export-png", "--project", p, "--output", dir + "/f.png"])).to_equal("Wrote {dir}/f.png")
+        expect(run(["export-png", "--project", p, "--output", dir + "/f.png"])).to_equal("Io")
+        expect(run(["gui", "--project", p, "--capture", dir + "/w.png"])).to_equal("Wrote {dir}/w.png")
+        expect(file_exists(dir + "/w.png")).to_equal(true)
+
+    it "names what is wrong with a command":
+        expect(run([])).to_contain("a command is required")
+        expect(run(["paint"])).to_contain("unknown command 'paint'")
+        expect(run(["run", "--input", "x"])).to_contain("--project is required")
+        expect(run(["run", "--project"])).to_contain("--project needs a value")
+        expect(run(["run", "--project", "a", "--project", "b"])).to_contain("given twice")
+        expect(run(["create", "--project", "build/test/n", "--name", "../x", "--width", "4", "--height", "4"])).to_contain("--name may hold")
+        expect(run(["create", "--project", "build/test/n", "--name", "x", "--width", "4", "--height", "0"])).to_equal("Range")
+        expect(run(["export-png", "--project", "build/test/none", "--output", "x"])).to_equal("Io")
+
+describe "hostile request lines":
+    it "are refused as Schema and change nothing":
+        val s = MediaService.open(project_new(ProjectSettings(name: "c", width: 4, height: 4, fps_num: 24, fps_den: 1, sample_rate: 48000, duration_frames: 9)).unwrap())
+        var deep = ""
+        for _ in 0..200:
+            deep = deep + "["
+        val stroke = HEAD + "\"op\":\"media.plan\",\"request\":\"p\",\"edits\":[{\"op\":\"paint.stroke\",\"id\":\"L-background\",\"color\":\"#000000FF\",\"radius\":1,\"hardness\":1,\"opacity\":1,\"spacing\":1,\"pressure\":\"none\",\"erase\":false,\"samples\":[[1,1,1]]}]}"
+        for line in ["", "null", "7", "[]", "{}", deep, "{\"v\":1", PLAN.replace("\"v\":1", "\"v\":1,\"v\":1"), PLAN.replace("\"v\":1", "\"v\":2"),
+            PLAN.replace("L-x", "../x"), PLAN.replace("L-x", ""), PLAN.replace("layer.add", "layer.nuke"), PLAN.replace("\"base\":0", "\"base\":-1"),
+            PLAN.replace("\"base\":0", "\"base\":0.5"), PLAN.replace("\"base\":0", "\"base\":1e300"), PLAN.replace("\"base\":0", "\"base\":\"0\""),
+            stroke.replace("#000000FF", "#00000GFF"), stroke.replace("\"radius\":1", "\"radius\":1e9"), stroke.replace("[1,1,1]", "[1,1]"), stroke.replace("[[1,1,1]]", "[]"),
+            PLAN.replace("{\"op\":\"layer.add\",\"id\":\"L-x\"}", "{\"op\":\"audio.add\",\"id\":\"A\",\"source\":\"../../etc/passwd\"}")]:
+            expect(s.handle(line)).to_contain("\"error\":\"Schema\"")
+        expect(s.handle(stroke)).to_contain("\"ok\":true")
+        expect(s.session.project.revision).to_equal(0)

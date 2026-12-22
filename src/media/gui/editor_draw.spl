@@ -1,0 +1,151 @@
+# Draws the editor into an ARGB buffer. No window and no GPU is needed, so a
+# test or a capture sees exactly what a window would show.
+
+use std.common.drawing.pixel.{rgba_word_to_argb_u32}
+use std.common.media.timeline.{timeline_frame_timecode}
+use std.common.ui.glyph_bitmap_8x16.{get_glyph_8x16}
+use src.media.core.project.{MediaProject}
+use src.media.gui.editor_app.{EditorApp, Gesture}
+use src.media.gui.editor_view.{UiRect, EditorView, Widget, stage_rect, time_rect, editor_widgets, x_of_frame, canvas_x, canvas_y, TOP_BAR, SIDE_BAR, STATUS_BAR}
+
+val INK: u32 = 0xFFE8EAEDu32
+val DIM: u32 = 0xFF9AA0A6u32
+val PANEL: u32 = 0xFF24272Bu32
+val BUTTON: u32 = 0xFF363A40u32
+val ACTIVE: u32 = 0xFF2F6FDEu32
+val STAGE: u32 = 0xFF17191Cu32
+
+pub class Surface:
+    width: i64
+    height: i64
+    pixels: [u32]
+
+impl Surface:
+    static fn create(width: i64, height: i64) -> Surface:
+        Surface(width: width, height: height, pixels: [PANEL; width * height])
+
+    me fill(r: UiRect, color: u32):
+        val x0 = if r.x < 0: 0 else: r.x
+        val x1 = if r.x + r.width > self.width: self.width else: r.x + r.width
+        var y = if r.y < 0: 0 else: r.y
+        val y1 = if r.y + r.height > self.height: self.height else: r.y + r.height
+        while y < y1:
+            var i = y * self.width + x0
+            val stop = y * self.width + x1
+            while i < stop:
+                self.pixels[i] = color
+                i = i + 1
+            y = y + 1
+
+    me write(x: i64, y: i64, content: text, color: u32):
+        var left = x
+        for b in content.bytes():
+            val glyph = get_glyph_8x16(b)
+            var row: i64 = 0
+            while row < 16:
+                val bits = glyph[row].to_i64()
+                var col: i64 = 0
+                while col < 8:
+                    val px = left + col
+                    val py = y + row
+                    if ((bits >> (7 - col)) & 1) == 1 and px >= 0 and py >= 0 and px < self.width and py < self.height:
+                        self.pixels[py * self.width + px] = color
+                    col = col + 1
+                row = row + 1
+            left = left + 8
+
+fn _over(word: i64, back: i64) -> u32:
+    # Display only: 8-bit source-over on an opaque gray
+    val a = word & 255
+    if a == 255:
+        return rgba_word_to_argb_u32(word)
+    val k = back * (255 - a) + 127
+    val r = (((word >> 24) & 255) * a + k) / 255
+    val g = (((word >> 16) & 255) * a + k) / 255
+    val b = (((word >> 8) & 255) * a + k) / 255
+    (4278190080 + r * 65536 + g * 256 + b) as u32
+
+fn _draw_canvas(s: Surface, v: EditorView, width: i64, height: i64, words: [i64]):
+    val stage = stage_rect(v)
+    s.fill(stage, STAGE)
+    var columns: [i64] = []
+    var x = stage.x
+    while x < stage.x + stage.width:
+        val cx = canvas_x(v, x.to_f64() + 0.5).floor().to_i64()
+        columns.push(if cx < width: cx else: -1)
+        x = x + 1
+    var y = stage.y
+    while y < stage.y + stage.height:
+        val cy = canvas_y(v, y.to_f64() + 0.5).floor().to_i64()
+        if cy >= 0 and cy < height:
+            var n: i64 = 0
+            while n < stage.width:
+                val cx = columns[n]
+                if cx >= 0:
+                    val check = if ((n / 8 + y / 8) & 1) == 0: 204 else: 255
+                    s.pixels[y * s.width + stage.x + n] = _over(words[cy * width + cx], check)
+                n = n + 1
+        y = y + 1
+
+fn _draw_live_stroke(s: Surface, app: EditorApp):
+    # Cheap feedback while the pointer is down; the release computes the real one
+    val v = app.view
+    val stage = stage_rect(v)
+    val r = v.radius * v.zoom
+    val color = match app.view.tool:
+        case Eraser: DIM
+        case _: rgba_word_to_argb_u32(v.color)
+    for p in app.samples:
+        val cx = v.origin_x + p.x * v.zoom
+        val cy = v.origin_y + p.y * v.zoom
+        var y = (cy - r).floor().to_i64()
+        while y.to_f64() <= cy + r:
+            var x = (cx - r).floor().to_i64()
+            while x.to_f64() <= cx + r:
+                val dx = x.to_f64() + 0.5 - cx
+                val dy = y.to_f64() + 0.5 - cy
+                if dx * dx + dy * dy <= r * r and stage.contains(x, y):
+                    s.pixels[y * s.width + x] = color
+                x = x + 1
+            y = y + 1
+
+fn _draw_time(s: Surface, v: EditorView, p: MediaProject):
+    val bar = time_rect(v)
+    s.fill(bar, STAGE)
+    var row: i64 = 0
+    for t in p.timeline.tracks:
+        if row < 3:
+            for c in t.clips:
+                val x0 = x_of_frame(v, p, c.start)
+                val x1 = x_of_frame(v, p, c.start + c.source_out - c.source_in)
+                s.fill(UiRect(x: x0, y: bar.y + 50 - row * 14, width: if x1 - x0 > 2: x1 - x0 - 1 else: 1, height: 12), ACTIVE)
+        row = row + 1
+    s.fill(UiRect(x: x_of_frame(v, p, v.frame), y: bar.y, width: 2, height: bar.height), 0xFFE5484Du32)
+    val code = match timeline_frame_timecode(p.timeline, v.frame, false):
+        case Ok(t): t
+        case Err(_): ""
+    s.write(8, bar.y + 4, "Frame {v.frame} / {p.duration_frames - 1}   {code}", INK)
+
+pub fn draw_editor(app: EditorApp, picture: [i64]) -> Surface:
+    """The whole window; picture is the rendered frame in RGBA words."""
+    val v = app.view
+    val p = app.project()
+    var s = Surface.create(v.width, v.height)
+    _draw_canvas(s, v, p.canvas.width.to_i64(), p.canvas.height.to_i64(), picture)
+    if val Gesture.Stroke = app.gesture:
+        _draw_live_stroke(s, app)
+    s.fill(UiRect(x: 0, y: 0, width: v.width, height: TOP_BAR), PANEL)
+    s.fill(UiRect(x: v.width - SIDE_BAR, y: TOP_BAR, width: SIDE_BAR, height: v.height - TOP_BAR), PANEL)
+    for w in editor_widgets(v, p):
+        val r = w.rect
+        if w.action.starts_with("color:"):
+            val word = w.action.substring(6, w.action.len()).parse_i64() ?? 255
+            s.fill(r, if w.active: INK else: BUTTON)
+            s.fill(UiRect(x: r.x + 2, y: r.y + 2, width: r.width - 4, height: r.height - 4), rgba_word_to_argb_u32(word))
+        else:
+            s.fill(r, if w.active: ACTIVE else: BUTTON)
+            s.write(r.x + 8, r.y + (r.height - 16) / 2, w.label, INK)
+    _draw_time(s, v, p)
+    s.fill(UiRect(x: 0, y: v.height - STATUS_BAR, width: v.width, height: STATUS_BAR), PANEL)
+    s.write(8, v.height - STATUS_BAR + 4, "{v.status}   |  size {v.radius}  zoom {(v.zoom * 100.0).to_i64()}%  revision {p.revision}", DIM)
+    s

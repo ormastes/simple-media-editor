@@ -1,0 +1,142 @@
+# Geometry of the editor window: panels, buttons and the canvas transform.
+#
+# Drawing and hit testing use the same widget list, so what a person sees is
+# what a click reaches.
+
+use src.media.core.project.{MediaProject}
+
+pub struct UiRect:
+    x: i64
+    y: i64
+    width: i64
+    height: i64
+
+impl UiRect:
+    fn contains(x: i64, y: i64) -> bool:
+        x >= self.x and y >= self.y and x < self.x + self.width and y < self.y + self.height
+
+pub struct Widget:
+    # The action that a click performs
+    action: text
+    label: text
+    rect: UiRect
+    active: bool
+
+pub enum Tool:
+    Brush
+    Eraser
+    Pan
+
+pub struct EditorView:
+    width: i64
+    height: i64
+    tool: Tool
+    layer: text
+    # RGBA layer word
+    color: i64
+    radius: f64
+    frame: i64
+    zoom: f64
+    # Window position of canvas pixel (0, 0)
+    origin_x: f64
+    origin_y: f64
+    status: text
+
+pub val TOP_BAR: i64 = 40
+pub val SIDE_BAR: i64 = 220
+pub val TIME_BAR: i64 = 72
+pub val STATUS_BAR: i64 = 24
+# RGBA words: black, white, red, orange, yellow, green, blue, purple
+pub val PALETTE: [i64] = [255, 4294967295, 3760922879, 4136116223, 4292099071, 799559679, 795860735, 2387599615]
+
+pub fn stage_rect(v: EditorView) -> UiRect:
+    """The part of the window that shows the canvas."""
+    UiRect(x: 0, y: TOP_BAR, width: v.width - SIDE_BAR, height: v.height - TOP_BAR - TIME_BAR - STATUS_BAR)
+
+pub fn time_rect(v: EditorView) -> UiRect:
+    UiRect(x: 0, y: v.height - TIME_BAR - STATUS_BAR, width: v.width, height: TIME_BAR)
+
+pub fn editor_view_fit(v: EditorView, p: MediaProject) -> EditorView:
+    """Center the canvas at the largest zoom that shows all of it."""
+    val s = stage_rect(v)
+    val w = p.canvas.width.to_f64()
+    val h = p.canvas.height.to_f64()
+    val zx = (s.width - 24).to_f64() / w
+    val zy = (s.height - 24).to_f64() / h
+    var z = if zx < zy: zx else: zy
+    if z >= 1.0:
+        z = z.floor()
+    z = _clamp_zoom(z)
+    var out = v
+    out.zoom = z
+    out.origin_x = s.x.to_f64() + ((s.width.to_f64() - w * z) / 2.0).floor()
+    out.origin_y = s.y.to_f64() + ((s.height.to_f64() - h * z) / 2.0).floor()
+    out
+
+fn _clamp_zoom(z: f64) -> f64:
+    if z < 0.02: 0.02 elif z > 64.0: 64.0 else: z
+
+pub fn editor_view_zoom(v: EditorView, factor: f64, x: f64, y: f64) -> EditorView:
+    """Zoom about a window point: the canvas pixel under it stays put."""
+    val z = _clamp_zoom(v.zoom * factor)
+    var out = v
+    out.origin_x = x - (x - v.origin_x) * z / v.zoom
+    out.origin_y = y - (y - v.origin_y) * z / v.zoom
+    out.zoom = z
+    out
+
+pub fn canvas_x(v: EditorView, x: f64) -> f64:
+    (x - v.origin_x) / v.zoom
+
+pub fn canvas_y(v: EditorView, y: f64) -> f64:
+    (y - v.origin_y) / v.zoom
+
+fn _is(v: EditorView, name: text) -> bool:
+    match v.tool:
+        case Brush: name == "tool:brush"
+        case Eraser: name == "tool:eraser"
+        case Pan: name == "tool:pan"
+
+pub fn editor_widgets(v: EditorView, p: MediaProject) -> [Widget]:
+    """Every button of the current window, in drawing order."""
+    var out: [Widget] = []
+    var x: i64 = 8
+    val bar = [("tool:brush", "Brush"), ("tool:eraser", "Eraser"), ("tool:pan", "Pan"), ("size-", "Size -"), ("size+", "Size +"),
+        ("undo", "Undo"), ("redo", "Redo"), ("fit", "Fit"), ("export-png", "PNG"), ("save", "Save")]
+    for b in bar:
+        val w = b.1.len() * 8 + 20
+        out.push(Widget(action: b.0, label: b.1, rect: UiRect(x: x, y: 6, width: w, height: 28), active: _is(v, b.0)))
+        x = x + w + 6
+    val side = v.width - SIDE_BAR
+    var n: i64 = 0
+    for c in PALETTE:
+        out.push(Widget(action: "color:{c}", label: "", rect: UiRect(x: side + 10 + n * 25, y: TOP_BAR + 10, width: 22, height: 22), active: c == v.color))
+        n = n + 1
+    var y = TOP_BAR + 46
+    out.push(Widget(action: "layer-add", label: "+ Layer", rect: UiRect(x: side + 10, y: y, width: 76, height: 24), active: false))
+    out.push(Widget(action: "opacity-", label: "Op -", rect: UiRect(x: side + 92, y: y, width: 54, height: 24), active: false))
+    out.push(Widget(action: "opacity+", label: "Op +", rect: UiRect(x: side + 152, y: y, width: 54, height: 24), active: false))
+    y = y + 32
+    # Topmost layer first, as people read a stack
+    var i = p.layers.len() - 1
+    while i >= 0 and y + 26 < v.height - TIME_BAR - STATUS_BAR:
+        val id = p.layers[i].id
+        if val Some(l) = p.layer(id):
+            val eye = if l.visible: "o" else: "-"
+            out.push(Widget(action: "visible:{id}", label: eye, rect: UiRect(x: side + 10, y: y, width: 24, height: 24), active: l.visible))
+            val percent = (l.opacity * 100.0 + 0.5).to_i64()
+            out.push(Widget(action: "layer:{id}", label: "{_short(id, 15)} {percent}%", rect: UiRect(x: side + 38, y: y, width: SIDE_BAR - 48, height: 24), active: id == v.layer))
+        y = y + 28
+        i = i - 1
+    out
+
+fn _short(s: text, n: i64) -> text:
+    if s.len() <= n: s else: s.substring(0, n - 1) + "~"
+
+pub fn frame_at_x(v: EditorView, p: MediaProject, x: i64) -> i64:
+    """The frame under a horizontal position of the time bar."""
+    val f = (x * p.duration_frames) / v.width
+    if f < 0: 0 elif f >= p.duration_frames: p.duration_frames - 1 else: f
+
+pub fn x_of_frame(v: EditorView, p: MediaProject, frame: i64) -> i64:
+    frame * v.width / p.duration_frames

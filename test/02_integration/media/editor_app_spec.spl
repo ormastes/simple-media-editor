@@ -1,0 +1,152 @@
+"""
+## Purpose and audience
+Pointer and keyboard work in the editor window makes the same edits as a
+script. Audience: people who paint, and agents that repeat their work.
+## Operator workflow
+simple test test/02_integration/media/editor_app_spec.spl
+## Verification guidance and troubleshooting
+No window opens here: events go straight to EditorApp, which the window host
+only forwards to. The host's own event loop needs a display.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.ui.key_code.{CANON_ESCAPE, CANON_Z}
+use src.media.core.project.{MediaProject, ProjectSettings, project_new}
+use src.media.gui.editor_app.{EditorApp, MOD_CTRL, MOD_SHIFT}
+use src.media.gui.editor_draw.{draw_editor}
+use src.media.gui.editor_view.{editor_widgets, time_rect, canvas_x, canvas_y}
+use src.media.protocol.service.{MediaService}
+
+fn service() -> MediaService:
+    MediaService.open(project_new(ProjectSettings(name: "g", width: 32, height: 16, fps_num: 24, fps_den: 1, sample_rate: 48000, duration_frames: 100)).unwrap())
+
+fn app() -> EditorApp:
+    val a = EditorApp.open(service(), 700, 360)
+    a.view.radius = 2.0
+    a
+
+# Window position of a canvas position
+fn wx(a: EditorApp, x: f64) -> f64:
+    a.view.origin_x + x * a.view.zoom
+
+fn wy(a: EditorApp, y: f64) -> f64:
+    a.view.origin_y + y * a.view.zoom
+
+fn drag(a: EditorApp):
+    a.pointer_down(wx(a, 4.0), wy(a, 5.0))
+    a.pointer_move(wx(a, 10.0), wy(a, 5.0))
+    a.pointer_up(wx(a, 10.0), wy(a, 5.0))
+
+fn click(a: EditorApp, action: text):
+    for w in editor_widgets(a.view, a.project()):
+        if w.action == action:
+            a.pointer_down((w.rect.x + 1).to_f64(), (w.rect.y + 1).to_f64())
+            a.pointer_up((w.rect.x + 1).to_f64(), (w.rect.y + 1).to_f64())
+            return
+    expect("button {action}").to_equal("on screen")
+
+fn pixels(p: MediaProject) -> [i64]:
+    p.layer("L-background").unwrap().pixels
+
+val PLAN = "{\"v\":1,\"op\":\"media.plan\",\"project\":\"g\",\"base\":0,\"request\":\"a\",\"edits\":[{\"op\":\"paint.stroke\",\"id\":\"L-background\",\"color\":\"#000000FF\",\"radius\":2,\"hardness\":0.8,\"opacity\":1,\"spacing\":0.5,\"pressure\":\"none\",\"erase\":false,\"samples\":[[4,5,1],[10,5,1]]}]}"
+val APPLY = "{\"v\":1,\"op\":\"media.apply\",\"project\":\"g\",\"base\":0,\"request\":\"b\",\"plan\":\"p-a\"}"
+
+fn near(a: f64, b: f64) -> bool:
+    (a - b).abs() < 0.0001
+
+describe "painting with the pointer":
+    it "gives the same pixels as the same stroke in a script":
+        val a = app()
+        drag(a)
+        val script = service()
+        script.handle(PLAN)
+        expect(script.handle(APPLY)).to_contain("\"ok\":true")
+        expect(pixels(a.project())).to_equal(pixels(script.session.project))
+        expect(pixels(a.project())[5 * 32 + 7]).to_equal(255)
+        expect(a.service.session.done.len()).to_equal(1)
+
+    it "makes one commit for one drag; Escape makes none":
+        val a = app()
+        drag(a)
+        expect(a.project().revision).to_equal(1)
+        a.pointer_down(wx(a, 4.0), wy(a, 9.0))
+        a.pointer_move(wx(a, 9.0), wy(a, 9.0))
+        a.key(CANON_ESCAPE, 0)
+        a.pointer_up(wx(a, 9.0), wy(a, 9.0))
+        expect(a.project().revision).to_equal(1)
+
+    it "undoes and redoes from the keyboard":
+        val a = app()
+        val blank = pixels(a.project())
+        drag(a)
+        val painted = pixels(a.project())
+        a.key(CANON_Z, MOD_CTRL)
+        expect(pixels(a.project())).to_equal(blank)
+        a.key(CANON_Z, MOD_CTRL + MOD_SHIFT)
+        expect(pixels(a.project())).to_equal(painted)
+        a.key(CANON_Z, MOD_CTRL)
+        a.key(CANON_Z, MOD_CTRL)
+        expect(a.view.status).to_equal("Nothing to undo")
+
+describe "buttons":
+    it "adds, dims and hides a layer, and paints on the selected one":
+        val a = app()
+        click(a, "layer-add")
+        expect(a.view.layer).to_equal("L-1")
+        drag(a)
+        expect(pixels(a.project())[5 * 32 + 7]).to_equal(0)
+        expect(a.project().layer("L-1").unwrap().pixels[5 * 32 + 7]).to_equal(255)
+        click(a, "opacity-")
+        expect(near(a.project().layer("L-1").unwrap().opacity, 0.9)).to_equal(true)
+        click(a, "visible:L-1")
+        expect(a.project().layer("L-1").unwrap().visible).to_equal(false)
+        click(a, "undo")
+        click(a, "undo")
+        click(a, "undo")
+        click(a, "undo")
+        expect(a.view.layer).to_equal("L-background")
+
+    it "reports a refused stroke and keeps the project":
+        val a = app()
+        a.service.session.project.locked.push("L-background")
+        drag(a)
+        expect(a.view.status).to_contain("Locked")
+        expect(a.project().revision).to_equal(0)
+
+    it "keeps every button apart from the others":
+        val a = app()
+        val ws = editor_widgets(a.view, a.project())
+        for p in ws:
+            for q in ws:
+                if p.action != q.action:
+                    expect(p.rect.contains(q.rect.x, q.rect.y)).to_equal(false)
+
+describe "looking around":
+    it "keeps the pixel under the pointer while zooming":
+        val a = app()
+        val x = wx(a, 20.0)
+        val y = wy(a, 3.0)
+        a.wheel(x, y, 1.0)
+        a.wheel(x, y, 1.0)
+        expect(near(canvas_x(a.view, x), 20.0)).to_equal(true)
+        expect(near(canvas_y(a.view, y), 3.0)).to_equal(true)
+
+    it "scrubs with the time bar and stops at both ends":
+        val a = app()
+        val y = (time_rect(a.view).y + 5).to_f64()
+        a.pointer_down(350.0, y)
+        expect(a.view.frame).to_equal(50)
+        a.pointer_move(5000.0, y)
+        expect(a.view.frame).to_equal(99)
+        a.pointer_move(-50.0, y)
+        a.pointer_up(-50.0, y)
+        expect(a.view.frame).to_equal(0)
+
+    it "draws painted pixels where they were painted":
+        val a = app()
+        a.act("color:4278190335")
+        drag(a)
+        val s = draw_editor(a, pixels(a.project()))
+        expect(s.pixels.len()).to_equal(700 * 360)
+        val at = wy(a, 5.5).to_i64() * 700 + wx(a, 7.5).to_i64()
+        expect(s.pixels[at].to_i64()).to_equal(0xFFFF0000)

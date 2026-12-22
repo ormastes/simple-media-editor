@@ -42,3 +42,6 @@ impl MediaError:
 
 pub fn media_error(kind: MediaErrorKind, detail: text) -> MediaError:
     MediaError(kind: kind, detail: detail)
+
+pub fn io_error(detail: text) -> MediaError:
+    MediaError(kind: MediaErrorKind.Io, detail: detail)

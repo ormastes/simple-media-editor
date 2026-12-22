@@ -4,6 +4,7 @@
 # canvas size and the project's frame rate; anything else is refused, not
 # stretched.
 
+use std.common.drawing.document.{BlendMode}
 use std.common.drawing.composite.{flatten_document, blend_word}
 use std.common.drawing.pixel.{argb_u32_to_rgba_words}
 use std.common.media.core.{ResourceBudget}
@@ -44,7 +45,7 @@ impl FrameSource:
                         if s.fps_num * p.fps_den != p.fps_num * s.fps_den:
                             return Err(media_error(MediaErrorKind.Unsupported, "{source} runs at {s.fps_num}/{s.fps_den} frames per second, not the project rate"))
                         # Two decoded sources cover a cut without keeping a whole edit in memory
-                        self.loaded = if self.loaded.len() >= 2: [self.loaded[1], LoadedVideo(source: source, stream: s)] else: self.loaded.push(LoadedVideo(source: source, stream: s))
+                        self.loaded = if self.loaded.len() >= 2: [self.loaded[1], LoadedVideo(source: source, stream: s)] else: self.loaded + [LoadedVideo(source: source, stream: s)]
                         Ok(s)
 
     me clip_pixels(p: MediaProject, c: Clip, frame: i64) -> Result<[i64], MediaError>:
@@ -88,6 +89,6 @@ pub fn render_frame(p: MediaProject, sources: FrameSource, frame: i64) -> Result
             var i = 0
             while i < out.len():
                 if top[i] & 255 != 0:
-                    out[i] = blend_word("normal", top[i], (top[i] & 255).to_f64() / 255.0, out[i])
+                    out[i] = blend_word(BlendMode.Normal, top[i], top[i] & 255, out[i])
                 i = i + 1
             Ok(out)

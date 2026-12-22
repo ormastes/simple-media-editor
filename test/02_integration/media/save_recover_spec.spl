@@ -40,7 +40,9 @@ val UNDO = "{\"v\":1,\"op\":\"media.history\",\"project\":\"beacon\",\"base\":42
 describe "reopening a saved project":
     it "keeps every kind of edit, and undoes them all after the restart":
         val dir = fresh("reopen")
-        val (store, service) = ProjectStore.create(dir, beacon_project()).unwrap()
+        val store_open = ProjectStore.create(dir, beacon_project()).unwrap()
+        val store = store_open.store
+        val service = store_open.service
         val original = state_of(service.session.project)
         val groups = [
             [MediaEdit.LayerAdd(id: "L-new"), MediaEdit.LayerOpacity(id: "L-new", value: 0.25)],
@@ -54,7 +56,9 @@ describe "reopening a saved project":
         val edited = state_of(service.session.project)
         expect(store.save(service, SaveStop.Never).unwrap()).to_equal(true)
         store.close()
-        val (again, reopened) = ProjectStore.open(dir).unwrap()
+        val again_open = ProjectStore.open(dir).unwrap()
+        val again = again_open.store
+        val reopened = again_open.service
         expect(state_of(reopened.session.project)).to_equal(edited)
         expect(reopened.session.project.mesh("M-tri").unwrap().indices).to_equal([0, 1, 2, 0, 1, 3])
         var i = reopened.session.done.len() - 1
@@ -68,12 +72,16 @@ describe "reopening a saved project":
 
     it "answers a repeated request from its stored reply":
         val dir = fresh("receipt")
-        val (store, service) = ProjectStore.create(dir, beacon_project()).unwrap()
+        val store_open = ProjectStore.create(dir, beacon_project()).unwrap()
+        val store = store_open.store
+        val service = store_open.service
         service.handle(STROKE)
         val applied = service.handle(APPLY)
         store.save(service, SaveStop.Never).unwrap()
         store.close()
-        val (again, reopened) = ProjectStore.open(dir).unwrap()
+        val again_open = ProjectStore.open(dir).unwrap()
+        val again = again_open.store
+        val reopened = again_open.service
         expect(reopened.handle(APPLY)).to_equal(applied)
         expect(reopened.session.project.revision).to_equal(42)
         expect(sample_pixel(reopened.session.project, "L-title", 1, 1).unwrap()).to_equal(4278190335)
@@ -84,26 +92,34 @@ describe "reopening a saved project":
 describe "a save that stops half way":
     it "leaves the previous revision before the root is replaced and the new one after":
         val dir = fresh("crash")
-        val (store, service) = ProjectStore.create(dir, beacon_project()).unwrap()
+        val store_open = ProjectStore.create(dir, beacon_project()).unwrap()
+        val store = store_open.store
+        val service = store_open.service
         service.handle(STROKE)
         service.handle(APPLY)
         expect(store.save(service, SaveStop.BeforeRoot).unwrap()).to_equal(false)
         store.close()
-        val (second, old) = ProjectStore.open(dir).unwrap()
+        val second_open = ProjectStore.open(dir).unwrap()
+        val second = second_open.store
+        val old = second_open.service
         expect(old.session.project.revision).to_equal(41)
         expect(sample_pixel(old.session.project, "L-title", 1, 1).unwrap()).to_equal(0)
         old.handle(STROKE)
         old.handle(APPLY)
         expect(second.save(old, SaveStop.BeforeCollect).unwrap()).to_equal(false)
         second.close()
-        val (third, new) = ProjectStore.open(dir).unwrap()
+        val third_open = ProjectStore.open(dir).unwrap()
+        val third = third_open.store
+        val new = third_open.service
         expect(new.session.project.revision).to_equal(42)
         expect(sample_pixel(new.session.project, "L-title", 1, 1).unwrap()).to_equal(4278190335)
         third.close()
 
     it "removes unused chunks but no other file":
         val dir = fresh("collect")
-        val (store, service) = ProjectStore.create(dir, beacon_project()).unwrap()
+        val store_open = ProjectStore.create(dir, beacon_project()).unwrap()
+        val store = store_open.store
+        val service = store_open.service
         val before = dir_list(dir + "/chunks").len()
         file_write_bytes(dir + "/chunks/notes.txt", [1u8])
         service.session.perform([MediaEdit.LayerOpacity(id: "L-title", value: 0.3)]).unwrap()
@@ -118,7 +134,9 @@ describe "a damaged or busy project":
     it "reports a missing chunk and an altered chunk as Corrupt":
         for damage in ["missing", "altered"]:
             val dir = fresh("damage")
-            val (store, service) = ProjectStore.create(dir, beacon_project()).unwrap()
+            val store_open = ProjectStore.create(dir, beacon_project()).unwrap()
+            val store = store_open.store
+            val service = store_open.service
             service.handle(STROKE)
             service.handle(APPLY)
             store.save(service, SaveStop.Never).unwrap()
@@ -133,7 +151,8 @@ describe "a damaged or busy project":
 
     it "refuses a newer format, a second project and a missing one":
         val dir = fresh("refuse")
-        val (store, _) = ProjectStore.create(dir, beacon_project()).unwrap()
+        val store_open = ProjectStore.create(dir, beacon_project()).unwrap()
+        val store = store_open.store
         expect(ProjectStore.create(dir, beacon_project()).unwrap_err().code()).to_equal("Io")
         store.close()
         file_write_bytes(dir + "/project.sdn", "{format: simple.media_project, version: 2}".bytes())

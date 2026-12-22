@@ -1,0 +1,173 @@
+# Delivery files: a PNG frame, a Y4M video, a WAV mix and an OBJ mesh.
+#
+# Video and audio are written piece by piece, so the length of a project is
+# limited by the disk and not by memory.
+
+use std.common.audio.wav_decode.{decode_wav}
+use std.common.audio.wav_encode.{encode_wav_f32}
+use std.common.drawing.pixel.{rgba_words_to_argb_u32}
+use std.common.image.png_encode.{encode_argb_to_png}
+use std.common.math.math.{math_pow}
+use std.common.media.core.{RationalTimebase}
+use std.common.media.dsp.{resample_windowed_sinc}
+use std.common.media.pixel.{ColorMatrix, ColorRange, PixelFormat, argb_to_yuv420p}
+use std.common.video.y4m.{Y4mStream, encode_y4m}
+use std.nogc_async_mut.engine.mesh_authoring.mesh_obj.{mesh_to_obj, obj_error_text}
+use std.nogc_sync_mut.io.file_ops.{file_read_under_root_bytes}
+use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+use src.media.core.project.{MediaProject}
+use src.media.export.frame.{FrameSource, MAX_SOURCE_BYTES, render_frame}
+use src.media.export.output_file.{OutputFile, write_new_file}
+
+val AUDIO_BLOCK: i64 = 48000
+val MAX_WAV_DATA: i64 = 4294967000
+val WAV_HEADER: i64 = 44
+
+pub fn export_png(p: MediaProject, sources: FrameSource, frame: i64, path: text) -> Result<bool, MediaError>:
+    """One frame with its alpha channel."""
+    val words = render_frame(p, sources, frame)?
+    write_new_file(path, encode_argb_to_png(rgba_words_to_argb_u32(words), p.canvas.width, p.canvas.height))
+
+fn _over_black(word: i64) -> i64:
+    # Video has no alpha
+    val a = word & 255
+    if a == 255:
+        return word
+    val r = (((word >> 24) & 255) * a + 127) / 255
+    val g = (((word >> 16) & 255) * a + 127) / 255
+    val b = (((word >> 8) & 255) * a + 127) / 255
+    r * 16777216 + g * 65536 + b * 256 + 255
+
+fn _video_bytes(p: MediaProject, words: [i64], frame: i64, first: bool) -> Result<[u8], MediaError>:
+    val w = p.canvas.width.to_i64()
+    val h = p.canvas.height.to_i64()
+    var opaque: [i64] = []
+    for x in words:
+        opaque.push(_over_black(x))
+    val time = match RationalTimebase.new(p.fps_den, p.fps_num):
+        case Err(e): return Err(media_error(MediaErrorKind.Range, e.message()))
+        case Ok(t): t
+    val yuv = match argb_to_yuv420p(rgba_words_to_argb_u32(opaque), w, h, ColorMatrix.BT709, ColorRange.Limited, frame, time):
+        case Err(e): return Err(media_error(MediaErrorKind.Unsupported, e.message()))
+        case Ok(f): f
+    match encode_y4m(Y4mStream(width: w, height: h, fps_num: p.fps_num, fps_den: p.fps_den, format: PixelFormat.Yuv420p, frames: [yuv])):
+        case Err(e): Err(media_error(MediaErrorKind.Unsupported, e.message()))
+        case Ok(bytes):
+            if first:
+                return Ok(bytes)
+            # Later frames go without the stream header, which is the first line
+            var i = 0
+            while bytes[i] != 10u8:
+                i = i + 1
+            Ok(bytes[i + 1:bytes.len()])
+
+pub fn export_video(p: MediaProject, sources: FrameSource, first: i64, count: i64, path: text) -> Result<i64, MediaError>:
+    """Frames first to first + count - 1 as BT.709 4:2:0 Y4M; returns the count."""
+    if count < 1 or not p.contains_frame(first) or not p.contains_frame(first + count - 1):
+        return Err(media_error(MediaErrorKind.Range, "frames {first} to {first + count - 1} are not all in the project"))
+    var out = OutputFile.begin(path)?
+    var n: i64 = 0
+    while n < count:
+        val bytes = match render_frame(p, sources, first + n):
+            case Err(e): Err(e)
+            case Ok(words): _video_bytes(p, words, n, n == 0)
+        match bytes:
+            case Err(e):
+                out.discard()
+                return Err(e)
+            case Ok(b): out.append(b)?
+        n = n + 1
+    out.finish()?
+    Ok(count)
+
+struct MixInput:
+    left: [f64]
+    right: [f64]
+    gain: f64
+
+fn _at_rate(samples: [f64], rate: i64, wanted: i64, source: text) -> Result<[f64], MediaError>:
+    if rate == wanted:
+        return Ok(samples)
+    match resample_windowed_sinc(samples, rate, wanted, 32):
+        case Err(e): Err(media_error(MediaErrorKind.Unsupported, "{source}: {e.message()}"))
+        case Ok(out): Ok(out)
+
+fn _load_track(p: MediaProject, root: text, source: text, gain_db: f64) -> Result<MixInput, MediaError>:
+    val bytes = match file_read_under_root_bytes(root, source, MAX_SOURCE_BYTES):
+        case Err(e): return Err(media_error(MediaErrorKind.Io, "cannot read {source}: {e}"))
+        case Ok(b): b
+    val wav = match decode_wav(bytes):
+        case Err(e): return Err(media_error(MediaErrorKind.Corrupt, "{source}: {e}"))
+        case Ok(w): w
+    if wav.channels != 1 and wav.channels != 2:
+        return Err(media_error(MediaErrorKind.Unsupported, "{source} has {wav.channels} channels; use mono or stereo"))
+    var left: [f64] = []
+    var right: [f64] = []
+    var i: i64 = 0
+    while i + wav.channels <= wav.samples.len():
+        left.push(wav.samples[i] as f64)
+        if wav.channels == 2:
+            right.push(wav.samples[i + 1] as f64)
+        i = i + wav.channels
+    val l = _at_rate(left, wav.sample_rate, p.sample_rate, source)?
+    val r = if wav.channels == 2: _at_rate(right, wav.sample_rate, p.sample_rate, source)? else: l
+    Ok(MixInput(left: l, right: r, gain: math_pow(10.0, gain_db / 20.0)))
+
+fn _u32_bytes(n: i64) -> [u8]:
+    [(n & 255) as u8, ((n >> 8) & 255) as u8, ((n >> 16) & 255) as u8, ((n >> 24) & 255) as u8]
+
+fn _stream_header(rate: i64, data_bytes: i64) -> [u8]:
+    # The encoder's own header, with the two length fields of the whole stream
+    var head = encode_wav_f32([], 2, rate.to_i32())
+    val riff = _u32_bytes(data_bytes + 36)
+    val data = _u32_bytes(data_bytes)
+    var i = 0
+    while i < 4:
+        head[4 + i] = riff[i]
+        head[40 + i] = data[i]
+        i = i + 1
+    head
+
+pub fn export_audio(p: MediaProject, root: text, path: text) -> Result<i64, MediaError>:
+    """The stereo 32-bit float mix of the whole project; returns its sample frames.
+
+    Every track starts at frame 0. Shorter tracks end in silence, longer ones
+    are cut at the end of the project. The mix is not limited: float WAV keeps
+    values above full scale."""
+    val total = p.sample_at(p.duration_frames)
+    if total * 8 > MAX_WAV_DATA:
+        return Err(media_error(MediaErrorKind.Unsupported, "the mix is longer than a WAV file can hold"))
+    var inputs: [MixInput] = []
+    for a in p.audio:
+        if a.source != "":
+            inputs.push(_load_track(p, root, a.source, a.gain_db)?)
+    var out = OutputFile.begin(path)?
+    out.append(_stream_header(p.sample_rate, total * 8))?
+    var at: i64 = 0
+    while at < total:
+        val stop = if at + AUDIO_BLOCK < total: at + AUDIO_BLOCK else: total
+        var block: [f32] = []
+        var i = at
+        while i < stop:
+            var l = 0.0
+            var r = 0.0
+            for t in inputs:
+                if i < t.left.len():
+                    l = l + t.left[i] * t.gain
+                    r = r + t.right[i] * t.gain
+            block.push(l as f32)
+            block.push(r as f32)
+            i = i + 1
+        val encoded = encode_wav_f32(block, 2, p.sample_rate.to_i32())
+        out.append(encoded[WAV_HEADER:encoded.len()])?
+        at = stop
+    out.finish()?
+    Ok(total)
+
+pub fn export_obj(p: MediaProject, id: text, path: text) -> Result<bool, MediaError>:
+    match p.mesh(id):
+        case None: Err(media_error(MediaErrorKind.UnknownTarget, "no mesh '{id}' in this project"))
+        case Some(m):
+            match mesh_to_obj(m, id):
+                case Err(e): Err(media_error(MediaErrorKind.Unsupported, obj_error_text(e)))
+                case Ok(obj): write_new_file(path, obj.bytes())

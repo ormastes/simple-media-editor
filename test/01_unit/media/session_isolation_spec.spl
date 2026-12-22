@@ -1,0 +1,96 @@
+"""
+## Purpose and audience
+Planning and previewing never change the project, and applying changes it
+exactly once. Audience: maintainers of edits and of the session.
+## Operator workflow
+simple test test/01_unit/media/session_isolation_spec.spl
+## Verification guidance and troubleshooting
+Run it compiled as well (SIMPLE_JIT_SPEC_ENTRY=1 simple run FILE). In Simple,
+`list.push(x)` changes `list` even where its result is used; build a new list
+with `list + [x]` instead.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.drawing.raster_edit.{PixelRect, StrokeSpec}
+use std.common.drawing.raster_stamp.{StampPoint}
+use std.common.engine.math3d.{Vec3}
+use std.common.media.timeline.{Clip}
+use src.media.core.edit.{MediaEdit}
+use src.media.core.project.{MediaProject, ProjectSettings, project_new}
+use src.media.core.session.{MediaSession}
+
+val TRIANGLE = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+
+fn session() -> MediaSession:
+    MediaSession.open(project_new(ProjectSettings(name: "i", width: 2, height: 2, fps_num: 24, fps_den: 1, sample_rate: 48000, duration_frames: 50)).unwrap())
+
+# Counts of everything an edit can add
+fn counts(p: MediaProject) -> [i64]:
+    var keys: i64 = 0
+    for c in p.curves:
+        keys = keys + c.keys.len()
+    [p.layers.len(), p.canvas.layers.len(), p.audio.len(), p.meshes.len(), p.curves.len(), keys, p.timeline.tracks[0].clips.len()]
+
+fn additions() -> [MediaEdit]:
+    [MediaEdit.LayerAdd(id: "L-a"), MediaEdit.AudioAdd(id: "A-a", source: "a.wav"), MediaEdit.MeshAdd(id: "M-a", obj: TRIANGLE),
+        MediaEdit.AnimationKey(id: "L-a", property: "opacity", frame: 3, value: 0.5),
+        MediaEdit.AnimationKey(id: "L-a", property: "opacity", frame: 9, value: 0.7),
+        MediaEdit.ClipInsert(track: 0, clip: Clip(id: "V-a", source: "a.y4m", start: 0, source_in: 0, source_out: 5, source_duration: 5))]
+
+val ROUND = StrokeSpec(radius_px: 1.0, hardness: 1.0, opacity: 1.0, spacing_px: 1.0, pressure_size: false, pressure_opacity: false, square: false, erase: false, color: 4278190335)
+
+fn picture(p: MediaProject) -> text:
+    val l = p.layer("L-background").unwrap()
+    val v = p.clip("V-a").unwrap()
+    val m = p.mesh("M-a").unwrap()
+    "{l.pixels} {l.mask} {l.opacity} {v.start} {v.source_in} {m.vertices[0].position.x} {p.audio[0].gain_db}"
+
+fn changes() -> [[MediaEdit]]:
+    [[MediaEdit.PaintStroke(id: "L-background", spec: ROUND, samples: [StampPoint(x: 1.0, y: 1.0, pressure: 1.0)])],
+        [MediaEdit.LayerPixels(id: "L-background", words: [1, 2, 3, 4])],
+        [MediaEdit.LayerMask(id: "L-background", rect: PixelRect(x: 0, y: 0, width: 1, height: 2), coverage: 9)],
+        [MediaEdit.LayerOpacity(id: "L-background", value: 0.5)],
+        [MediaEdit.ClipTrimIn(id: "V-a", source_frame: 2)], [MediaEdit.ClipMove(id: "V-a", track: 0, start: 7)],
+        [MediaEdit.MeshMoveVertex(id: "M-a", vertex: 0, to: Vec3(x: 4.0, y: 0.0, z: 0.0))], [MediaEdit.AudioGain(id: "A-a", db: -2.0)]]
+
+describe "a change of an existing thing":
+    it "shows only after apply, for every kind of change, and undo restores it":
+        val s = session()
+        s.perform(additions()).unwrap()
+        for edits in changes():
+            val base = s.project.revision
+            val before = picture(s.project)
+            s.plan("p{base}", base, edits).unwrap()
+            val seen = picture(s.preview(base, "p{base}").unwrap())
+            expect(picture(s.project)).to_equal(before)
+            expect(seen == before).to_equal(false)
+            s.apply(base, "p{base}", "c{base}").unwrap()
+            expect(picture(s.project)).to_equal(seen)
+            s.undo(base + 1, "c{base}").unwrap()
+            expect(picture(s.project)).to_equal(before)
+
+describe "one plan with an addition of every kind":
+    it "changes nothing until it is applied, and then adds each thing once":
+        val s = session()
+        val empty = [1, 1, 0, 0, 0, 0, 0]
+        s.plan("p", 0, additions()).unwrap()
+        expect(counts(s.project)).to_equal(empty)
+        expect(counts(s.preview(0, "p").unwrap())).to_equal([2, 2, 1, 1, 1, 2, 1])
+        s.preview(0, "p").unwrap()
+        expect(counts(s.project)).to_equal(empty)
+        s.apply(0, "p", "c").unwrap()
+        expect(counts(s.project)).to_equal([2, 2, 1, 1, 1, 2, 1])
+
+    it "goes away completely with undo and returns once with redo":
+        val s = session()
+        val id = s.perform(additions()).unwrap()
+        s.undo(1, id).unwrap()
+        expect(counts(s.project)).to_equal([1, 1, 0, 0, 0, 0, 0])
+        s.redo(2, id).unwrap()
+        expect(counts(s.project)).to_equal([2, 2, 1, 1, 1, 2, 1])
+
+    it "leaves the project alone when a later edit in the batch is refused":
+        val s = session()
+        val r = s.plan("p", 0, additions() + [MediaEdit.AudioGain(id: "A-none", db: 1.0)])
+        expect(r.is_err()).to_equal(true)
+        expect(counts(s.project)).to_equal([1, 1, 0, 0, 0, 0, 0])

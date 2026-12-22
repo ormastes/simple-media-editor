@@ -1,6 +1,11 @@
-use src.media.contract.{media_workspace_presets}
+use std.nogc_sync_mut.io_runtime.{get_args}
+use src.media.cli.{cli_main}
 
 fn main() -> i64:
-    val presets = media_workspace_presets()
-    print "[simple-media-editor] gui-heavy ready ({presets.len()} workspaces)"
-    0
+    # The runner puts the script name first, and "--" before our own arguments
+    var args = get_args()
+    if args.len() > 0 and args[0].ends_with(".spl"):
+        args = args[1:args.len()]
+    if args.len() > 0 and args[0] == "--":
+        args = args[1:args.len()]
+    cli_main(args)
