@@ -16,7 +16,7 @@ A person or a script can create a project, paint, animate, cut, mix, model, undo
 - AC-7: knowledge update: README, protocol page, plan, gate ledger. PASS
 
 ## Phase
-verify-done; ship pending
+ship: PR open, waits for the SDK PR
 
 ## Log
 - found by looking at the captured window: a planned layer was added twice in compiled code. `list.push(x)` as an expression changes the list there. Fixed here and in the SDK.
@@ -25,3 +25,4 @@ verify-done; ship pending
 - native build with rc.82: links in about 10 minutes, runs, and computes wrong fractions. `self_check.spl` refuses it.
 - evidence: 12 rounds of `kill -9` during saves, no acknowledged edit lost.
 - blocked: no display, no spl_winit library, native arithmetic.
+- SDK PR: https://github.com/ormastes/simple/pull/19703
