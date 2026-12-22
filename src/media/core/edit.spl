@@ -1,0 +1,280 @@
+# Edits and their reversible deltas.
+#
+# edit_prepare validates one edit against a project and returns the delta that
+# performs it. A delta holds both directions, so undo applies delta_invert.
+
+use std.common.drawing.document.{DrawingDocument, DrawingLayer}
+use std.common.drawing.raster_edit.{PixelRect, RasterError, RasterPatch, StrokeSpec, raster_prepare_stroke, raster_apply_patch, raster_invert_patch}
+use std.common.drawing.raster_stamp.{StampPoint}
+use std.common.drawing.pixel.{rgba_words_to_argb_u32, argb_u32_to_rgba_words}
+use std.common.image.photo.adjust.{photo_document_new, photo_document_with_edit, photo_document_render, photo_edit_exposure}
+use std.common.media.timeline.{Clip, TimelineEdit, TimelineError, timeline_apply, edit_invert, edit_insert, edit_split, edit_trim_in, edit_trim_out, edit_move, edit_ripple_delete}
+use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+use src.media.core.project.{MediaProject, LayerRef, Curve, CurveKey, AudioTrack, curve_with_key}
+
+pub enum MediaEdit:
+    LayerAdd(id: text)
+    LayerOpacity(id: text, value: f64)
+    LayerVisible(id: text, visible: bool)
+    LayerMask(id: text, rect: PixelRect, coverage: i64)
+    LayerExposure(id: text, ev: f64)
+    PaintStroke(id: text, spec: StrokeSpec, samples: [StampPoint])
+    AnimationKey(id: text, property: text, frame: i64, value: f64)
+    ClipInsert(track: i64, clip: Clip)
+    ClipSplit(id: text, frame: i64, right_id: text)
+    ClipTrimIn(id: text, source_frame: i64)
+    ClipTrimOut(id: text, source_frame: i64)
+    ClipMove(id: text, track: i64, start: i64)
+    ClipRippleDelete(id: text)
+    AudioAdd(id: text, source: text)
+    AudioGain(id: text, db: f64)
+
+# The layer settings that an edit may change without touching pixels
+pub struct LayerLook:
+    opacity: f64
+    visible: bool
+    mask: [i64]
+
+pub enum MediaDelta:
+    Nothing
+    Raster(patch: RasterPatch)
+    Look(layer_id: i64, before: LayerLook, after: LayerLook)
+    AddLayer(ref: LayerRef)
+    RemoveLayer(ref: LayerRef)
+    Clips(edit: TimelineEdit)
+    Curves(before: [Curve], after: [Curve])
+    Audio(before: [AudioTrack], after: [AudioTrack])
+
+fn _raster_error(e: RasterError) -> MediaError:
+    val kind = match e:
+        case Locked(_): MediaErrorKind.Locked
+        case UnknownLayer(_): MediaErrorKind.UnknownTarget
+        case StalePatch(_): MediaErrorKind.StaleRevision
+        case InvalidStroke(_): MediaErrorKind.Range
+        case UnsupportedTool(_): MediaErrorKind.Unsupported
+        case BufferSize(_): MediaErrorKind.Corrupt
+    media_error(kind, e.message())
+
+fn _timeline_error(e: TimelineError) -> MediaError:
+    val kind = match e.kind():
+        case "DuplicateClip": MediaErrorKind.DuplicateId
+        case "UnknownClip": MediaErrorKind.UnknownTarget
+        case "UnknownTrack": MediaErrorKind.UnknownTarget
+        case "StaleHistory": MediaErrorKind.StaleRevision
+        case _: MediaErrorKind.Range
+    media_error(kind, e.message())
+
+fn _unknown(what: text, id: text) -> MediaError:
+    media_error(MediaErrorKind.UnknownTarget, "no {what} '{id}' in this project")
+
+pub fn edit_target(e: MediaEdit) -> text:
+    """The stable ID that the edit addresses; a lock on it refuses the edit."""
+    match e:
+        case LayerAdd(id): id
+        case LayerOpacity(id, _): id
+        case LayerVisible(id, _): id
+        case LayerMask(id, _, _): id
+        case LayerExposure(id, _): id
+        case PaintStroke(id, _, _): id
+        case AnimationKey(id, _, _, _): id
+        case ClipInsert(_, clip): clip.id
+        case ClipSplit(id, _, _): id
+        case ClipTrimIn(id, _): id
+        case ClipTrimOut(id, _): id
+        case ClipMove(id, _, _): id
+        case ClipRippleDelete(id): id
+        case AudioAdd(id, _): id
+        case AudioGain(id, _): id
+
+fn _layer(p: MediaProject, id: text) -> Result<DrawingLayer, MediaError>:
+    match p.layer(id):
+        case Some(l): Ok(l)
+        case None: Err(_unknown("layer", id))
+
+fn _look(l: DrawingLayer) -> LayerLook:
+    LayerLook(opacity: l.opacity, visible: l.visible, mask: l.mask)
+
+fn _clips(p: MediaProject, r: Result<TimelineEdit, TimelineError>) -> Result<MediaDelta, MediaError>:
+    match r:
+        case Err(e): Err(_timeline_error(e))
+        case Ok(edit):
+            match timeline_apply(p.timeline, edit):
+                case Err(e): Err(_timeline_error(e))
+                case Ok(next):
+                    for t in next.tracks:
+                        for c in t.clips:
+                            if c.start + c.source_out - c.source_in > p.duration_frames:
+                                return Err(media_error(MediaErrorKind.Range, "clip '{c.id}' ends after the project"))
+                    Ok(MediaDelta.Clips(edit: edit))
+
+fn _mask(p: MediaProject, l: DrawingLayer, rect: PixelRect, coverage: i64) -> Result<[i64], MediaError>:
+    val w = l.width.to_i64()
+    val h = l.height.to_i64()
+    if rect.x < 0 or rect.y < 0 or rect.width < 1 or rect.height < 1 or rect.x + rect.width > w or rect.y + rect.height > h:
+        return Err(media_error(MediaErrorKind.Range, "mask rectangle does not fit the {w}x{h} canvas"))
+    var mask: [i64] = []
+    var i: i64 = 0
+    while i < w * h:
+        val x = i % w
+        val y = i / w
+        if x >= rect.x and x < rect.x + rect.width and y >= rect.y and y < rect.y + rect.height:
+            mask.push(coverage)
+        elif l.mask.len() > 0:
+            mask.push(l.mask[i])
+        else:
+            mask.push(255)
+        i = i + 1
+    Ok(mask)
+
+fn _exposure(l: DrawingLayer, ev: f64) -> Result<MediaDelta, MediaError>:
+    val edit = photo_edit_exposure(ev)
+    if edit.is_err():
+        return Err(media_error(MediaErrorKind.Range, edit.unwrap_err()))
+    val source = photo_document_new(rgba_words_to_argb_u32(l.pixels), l.width, l.height)
+    match photo_document_render(photo_document_with_edit(source, edit.unwrap())):
+        case Err(e): Err(media_error(MediaErrorKind.Corrupt, e))
+        case Ok(argb):
+            val rect = PixelRect(x: 0, y: 0, width: l.width.to_i64(), height: l.height.to_i64())
+            Ok(MediaDelta.Raster(patch: RasterPatch(layer_id: l.layer_id, rect: rect, before: l.pixels, after: argb_u32_to_rgba_words(argb))))
+
+fn _animate(p: MediaProject, id: text, property: text, key: CurveKey) -> Result<MediaDelta, MediaError>:
+    var curve = Curve(id: id, property: property, keys: [])
+    match p.curve(id, property):
+        case Some(c): curve = c
+        case None:
+            # A layer can always be animated; other nodes declare their curves
+            if property != "opacity" or p.layer(id).is_none():
+                return Err(_unknown("animated {property}", id))
+    if not p.contains_frame(key.frame):
+        return Err(media_error(MediaErrorKind.Range, "frame {key.frame} is outside the project"))
+    val next = curve_with_key(curve, key)
+    var after: [Curve] = []
+    var found = false
+    for c in p.curves:
+        if c.id == id and c.property == property:
+            after.push(next)
+            found = true
+        else:
+            after.push(c)
+    if not found:
+        after.push(next)
+    Ok(MediaDelta.Curves(before: p.curves, after: after))
+
+pub fn edit_prepare(p: MediaProject, e: MediaEdit) -> Result<MediaDelta, MediaError>:
+    """Validate an edit and compute its delta. The project is not changed."""
+    val target = edit_target(e)
+    if p.locked.contains(target):
+        return Err(media_error(MediaErrorKind.Locked, "'{target}' is locked"))
+    match e:
+        case LayerAdd(id):
+            if p.layer(id).is_some():
+                return Err(media_error(MediaErrorKind.DuplicateId, "layer '{id}' exists"))
+            Ok(MediaDelta.AddLayer(ref: LayerRef(id: id, layer_id: p.canvas.next_layer_id)))
+        case LayerOpacity(id, value):
+            val l = _layer(p, id)?
+            Ok(MediaDelta.Look(layer_id: l.layer_id, before: _look(l), after: LayerLook(opacity: value, visible: l.visible, mask: l.mask)))
+        case LayerVisible(id, visible):
+            val l = _layer(p, id)?
+            Ok(MediaDelta.Look(layer_id: l.layer_id, before: _look(l), after: LayerLook(opacity: l.opacity, visible: visible, mask: l.mask)))
+        case LayerMask(id, rect, coverage):
+            val l = _layer(p, id)?
+            val mask = _mask(p, l, rect, coverage)?
+            Ok(MediaDelta.Look(layer_id: l.layer_id, before: _look(l), after: LayerLook(opacity: l.opacity, visible: l.visible, mask: mask)))
+        case LayerExposure(id, ev):
+            val l = _layer(p, id)?
+            _exposure(l, ev)
+        case PaintStroke(id, spec, samples):
+            val l = _layer(p, id)?
+            match raster_prepare_stroke(p.canvas, l.layer_id, spec, samples):
+                case Err(err): Err(_raster_error(err))
+                case Ok(None): Ok(MediaDelta.Nothing)
+                case Ok(Some(patch)): Ok(MediaDelta.Raster(patch: patch))
+        case AnimationKey(id, property, frame, value):
+            _animate(p, id, property, CurveKey(frame: frame, value: value))
+        case ClipInsert(track, clip): _clips(p, Ok(edit_insert(track, clip)))
+        case ClipSplit(id, frame, right_id):
+            if p.clip(id).is_some() and p.clip(right_id).is_some():
+                return Err(media_error(MediaErrorKind.DuplicateId, "clip '{right_id}' exists"))
+            _clips(p, edit_split(p.timeline, id, frame, right_id))
+        case ClipTrimIn(id, source_frame): _clips(p, edit_trim_in(p.timeline, id, source_frame))
+        case ClipTrimOut(id, source_frame): _clips(p, edit_trim_out(p.timeline, id, source_frame))
+        case ClipMove(id, track, start): _clips(p, edit_move(p.timeline, id, track, start))
+        case ClipRippleDelete(id): _clips(p, edit_ripple_delete(p.timeline, id))
+        case AudioAdd(id, source):
+            if p.audio_track(id).is_some():
+                return Err(media_error(MediaErrorKind.DuplicateId, "audio track '{id}' exists"))
+            Ok(MediaDelta.Audio(before: p.audio, after: p.audio.push(AudioTrack(id: id, gain_db: 0.0, source: source))))
+        case AudioGain(id, db):
+            if p.audio_track(id).is_none():
+                return Err(_unknown("audio track", id))
+            var after: [AudioTrack] = []
+            for a in p.audio:
+                after.push(if a.id == id: AudioTrack(id: id, gain_db: db, source: a.source) else: a)
+            Ok(MediaDelta.Audio(before: p.audio, after: after))
+
+pub fn delta_invert(d: MediaDelta) -> MediaDelta:
+    """The delta that restores what this one replaced."""
+    match d:
+        case Nothing: MediaDelta.Nothing
+        case Raster(patch): MediaDelta.Raster(patch: raster_invert_patch(patch))
+        case Look(id, before, after): MediaDelta.Look(layer_id: id, before: after, after: before)
+        case AddLayer(r): MediaDelta.RemoveLayer(ref: r)
+        case RemoveLayer(r): MediaDelta.AddLayer(ref: r)
+        case Clips(edit): MediaDelta.Clips(edit: edit_invert(edit))
+        case Curves(before, after): MediaDelta.Curves(before: after, after: before)
+        case Audio(before, after): MediaDelta.Audio(before: after, after: before)
+
+fn _with(p: MediaProject, canvas: DrawingDocument, layers: [LayerRef]) -> MediaProject:
+    var next = p
+    next.canvas = canvas
+    next.layers = layers
+    next
+
+pub fn delta_apply(p: MediaProject, d: MediaDelta) -> Result<MediaProject, MediaError>:
+    """Perform a delta. The revision is the session's concern."""
+    match d:
+        case Nothing: Ok(p)
+        case Raster(patch):
+            match raster_apply_patch(p.canvas, patch):
+                case Err(e): Err(_raster_error(e))
+                case Ok(canvas): Ok(_with(p, canvas, p.layers))
+        case Look(id, _, look):
+            for l in p.canvas.layers:
+                if l.layer_id == id:
+                    val next = l.with_opacity(look.opacity).with_visibility(look.visible).with_mask(look.mask)
+                    return Ok(_with(p, p.canvas.with_layer(next), p.layers))
+            Err(_unknown("layer number", "{id}"))
+        case AddLayer(r):
+            var canvas = p.canvas
+            canvas.next_layer_id = r.layer_id
+            canvas = canvas.add_layer(r.id)
+            Ok(_with(p, canvas, p.layers.push(r)))
+        case RemoveLayer(r):
+            var kept: [DrawingLayer] = []
+            for l in p.canvas.layers:
+                if l.layer_id != r.layer_id:
+                    kept.push(l)
+            var refs: [LayerRef] = []
+            for x in p.layers:
+                if x.layer_id != r.layer_id:
+                    refs.push(x)
+            var canvas = p.canvas
+            canvas.layers = kept
+            canvas.active_layer_id = kept[kept.len() - 1].layer_id
+            canvas.next_layer_id = r.layer_id
+            Ok(_with(p, canvas, refs))
+        case Clips(edit):
+            match timeline_apply(p.timeline, edit):
+                case Err(e): Err(_timeline_error(e))
+                case Ok(timeline):
+                    var next = p
+                    next.timeline = timeline
+                    Ok(next)
+        case Curves(_, after):
+            var next = p
+            next.curves = after
+            Ok(next)
+        case Audio(_, after):
+            var next = p
+            next.audio = after
+            Ok(next)

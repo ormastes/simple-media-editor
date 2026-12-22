@@ -1,0 +1,298 @@
+# Strict decoder of media.* request lines.
+#
+# Fields, limits and names follow test/fixtures/agent_contract_kit and
+# doc/04_architecture/media_protocol_v1.md. Unknown fields are refused.
+
+use std.common.json.parser.{JsonParseLimits}
+use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_get, json_value_keys}
+use std.common.drawing.raster_edit.{PixelRect, StrokeSpec}
+use std.common.drawing.raster_stamp.{StampPoint}
+use std.common.media.timeline.{Clip}
+use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+use src.media.core.edit.{MediaEdit}
+
+pub enum RequestBody:
+    Describe
+    Query(at: i64, frame: i64)
+    Sample(at: i64, layer: text, x: i64, y: i64)
+    Plan(base: i64, edits: [MediaEdit])
+    Preview(base: i64, plan: text, frames: [i64])
+    Apply(base: i64, plan: text)
+    History(base: i64, action: text, commit: text)
+
+pub struct Request:
+    project: text
+    id: text
+    body: RequestBody
+
+val MAX_SAFE_INT: i64 = 9007199254740991
+pub val MAX_EDITS: i64 = 128
+pub val MAX_FRAMES: i64 = 16
+pub val MAX_STROKE_SAMPLES: i64 = 4096
+
+fn _bad(detail: text) -> MediaError:
+    media_error(MediaErrorKind.Schema, detail)
+
+fn _fields(v: JsonValue, allowed: [text]) -> Result<bool, MediaError>:
+    match v:
+        case Object(keys, _):
+            for k in keys:
+                if not allowed.contains(k):
+                    return Err(_bad("unexpected field '{k}'"))
+            for k in allowed:
+                if not keys.contains(k):
+                    return Err(_bad("missing field '{k}'"))
+            Ok(true)
+        case _: Err(_bad("expected an object"))
+
+fn _get(v: JsonValue, key: text) -> Result<JsonValue, MediaError>:
+    match json_value_get(v, key):
+        case Some(x): Ok(x)
+        case None: Err(_bad("missing field '{key}'"))
+
+fn _number_of(v: JsonValue, what: text, lo: f64, hi: f64) -> Result<f64, MediaError>:
+    var n = 0.0
+    match v:
+        case Int(i): n = i.to_f64()
+        case Float(f): n = f
+        case _: return Err(_bad("{what} must be a number"))
+    if not (n >= lo and n <= hi):
+        return Err(_bad("{what} must be from {lo} to {hi}"))
+    Ok(n)
+
+fn _number(v: JsonValue, key: text, lo: f64, hi: f64) -> Result<f64, MediaError>:
+    val x = _get(v, key)?
+    _number_of(x, key, lo, hi)
+
+fn _int_of(v: JsonValue, what: text, lo: i64) -> Result<i64, MediaError>:
+    val n = _number_of(v, what, lo.to_f64(), MAX_SAFE_INT.to_f64())?
+    if n != n.floor():
+        return Err(_bad("{what} must be a whole number"))
+    Ok(n.to_i64())
+
+fn _int(v: JsonValue, key: text, lo: i64) -> Result<i64, MediaError>:
+    val x = _get(v, key)?
+    _int_of(x, key, lo)
+
+fn _text(v: JsonValue, key: text) -> Result<text, MediaError>:
+    val x = _get(v, key)?
+    match x:
+        case Str(s): Ok(s)
+        case _: Err(_bad("{key} must be a string"))
+
+fn _bool(v: JsonValue, key: text) -> Result<bool, MediaError>:
+    val x = _get(v, key)?
+    match x:
+        case Bool(b): Ok(b)
+        case _: Err(_bad("{key} must be true or false"))
+
+fn _list(v: JsonValue, key: text, max: i64) -> Result<[JsonValue], MediaError>:
+    val x = _get(v, key)?
+    match x:
+        case Array(items):
+            if items.len() < 1 or items.len() > max:
+                return Err(_bad("{key} must hold 1 to {max} items"))
+            Ok(items)
+        case _: Err(_bad("{key} must be an array"))
+
+pub fn valid_id(s: text) -> bool:
+    """Letters, digits, '_', '.', '-'; starts with a letter or digit; at most 96."""
+    val n = s.byte_len()
+    if n < 1 or n > 96:
+        return false
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        val word = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        if not word and (i == 0 or (b != 95 and b != 46 and b != 45)):
+            return false
+        i = i + 1
+    true
+
+fn _id(v: JsonValue, key: text) -> Result<text, MediaError>:
+    val s = _text(v, key)?
+    if not valid_id(s):
+        return Err(_bad("{key} is not a valid ID"))
+    Ok(s)
+
+fn _hex(b: i64) -> i64:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 97 and b <= 102:
+        return b - 87
+    if b >= 65 and b <= 70:
+        return b - 55
+    -1
+
+pub fn parse_color(s: text) -> Result<i64, MediaError>:
+    """Parse #RRGGBBAA to an RGBA layer word."""
+    if s.byte_len() != 9 or s.byte_at(0) != 35:
+        return Err(_bad("color must be #RRGGBBAA"))
+    var word: i64 = 0
+    var i = 1
+    while i < 9:
+        val d = _hex(s.byte_at(i).to_i64())
+        if d < 0:
+            return Err(_bad("color must be #RRGGBBAA"))
+        word = word * 16 + d
+        i = i + 1
+    Ok(word)
+
+pub fn safe_relative_path(s: text) -> bool:
+    """A path that stays inside the project folder."""
+    if s == "" or s.byte_len() > 1024 or s.starts_with("/") or s.contains("\\") or s.contains(":"):
+        return false
+    for part in s.split("/"):
+        if part == "" or part == "." or part == "..":
+            return false
+    true
+
+fn _stroke(v: JsonValue) -> Result<MediaEdit, MediaError>:
+    val _ = _fields(v, ["op", "id", "color", "radius", "hardness", "opacity", "spacing", "pressure", "erase", "samples"])?
+    val pressure = _text(v, "pressure")?
+    if not ["none", "size", "opacity", "both"].contains(pressure):
+        return Err(_bad("pressure must be none, size, opacity or both"))
+    var samples: [StampPoint] = []
+    for s in _list(v, "samples", MAX_STROKE_SAMPLES)?:
+        match s:
+            case Array(xs):
+                if xs.len() != 3:
+                    return Err(_bad("a sample is [x, y, pressure]"))
+                samples.push(StampPoint(
+                    x: _number_of(xs[0], "sample x", -65536.0, 65536.0)?,
+                    y: _number_of(xs[1], "sample y", -65536.0, 65536.0)?,
+                    pressure: _number_of(xs[2], "sample pressure", 0.0, 1.0)?))
+            case _: return Err(_bad("a sample is [x, y, pressure]"))
+    val spec = StrokeSpec(
+        radius_px: _number(v, "radius", 0.1, 2048.0)?,
+        hardness: _number(v, "hardness", 0.0, 1.0)?,
+        opacity: _number(v, "opacity", 0.0, 1.0)?,
+        spacing_px: _number(v, "spacing", 0.25, 4096.0)?,
+        pressure_size: pressure == "size" or pressure == "both",
+        pressure_opacity: pressure == "opacity" or pressure == "both",
+        square: false,
+        erase: _bool(v, "erase")?,
+        color: parse_color(_text(v, "color")?)?)
+    Ok(MediaEdit.PaintStroke(id: _id(v, "id")?, spec: spec, samples: samples))
+
+fn _edit(v: JsonValue) -> Result<MediaEdit, MediaError>:
+    val op = _text(v, "op")?
+    if op == "layer.add":
+        val _ = _fields(v, ["op", "id"])?
+        return Ok(MediaEdit.LayerAdd(id: _id(v, "id")?))
+    if op == "layer.opacity":
+        val _ = _fields(v, ["op", "id", "value"])?
+        return Ok(MediaEdit.LayerOpacity(id: _id(v, "id")?, value: _number(v, "value", 0.0, 1.0)?))
+    if op == "layer.visible":
+        val _ = _fields(v, ["op", "id", "visible"])?
+        return Ok(MediaEdit.LayerVisible(id: _id(v, "id")?, visible: _bool(v, "visible")?))
+    if op == "layer.mask":
+        val _ = _fields(v, ["op", "id", "x", "y", "width", "height", "coverage"])?
+        val rect = PixelRect(x: _int(v, "x", 0)?, y: _int(v, "y", 0)?, width: _int(v, "width", 1)?, height: _int(v, "height", 1)?)
+        val coverage = _int(v, "coverage", 0)?
+        if coverage > 255:
+            return Err(_bad("coverage must be from 0 to 255"))
+        return Ok(MediaEdit.LayerMask(id: _id(v, "id")?, rect: rect, coverage: coverage))
+    if op == "layer.exposure":
+        val _ = _fields(v, ["op", "id", "ev"])?
+        return Ok(MediaEdit.LayerExposure(id: _id(v, "id")?, ev: _number(v, "ev", -10.0, 10.0)?))
+    if op == "paint.stroke":
+        return _stroke(v)
+    if op == "animation.key":
+        val _ = _fields(v, ["op", "id", "property", "frame", "value", "interpolation"])?
+        val property = _text(v, "property")?
+        if _text(v, "interpolation")? != "linear":
+            return Err(_bad("interpolation must be linear"))
+        var value = 0.0
+        if property == "yaw_deg":
+            value = _number(v, "value", -3600.0, 3600.0)?
+        elif property == "opacity":
+            value = _number(v, "value", 0.0, 1.0)?
+        else:
+            return Err(_bad("property must be yaw_deg or opacity"))
+        return Ok(MediaEdit.AnimationKey(id: _id(v, "id")?, property: property, frame: _int(v, "frame", 0)?, value: value))
+    if op == "clip.insert":
+        val _ = _fields(v, ["op", "id", "track", "source", "start", "source_in", "source_out", "source_duration"])?
+        val source = _text(v, "source")?
+        if not safe_relative_path(source):
+            return Err(_bad("source must be a path inside the project"))
+        val clip = Clip(id: _id(v, "id")?, source: source, start: _int(v, "start", 0)?,
+            source_in: _int(v, "source_in", 0)?, source_out: _int(v, "source_out", 1)?, source_duration: _int(v, "source_duration", 1)?)
+        return Ok(MediaEdit.ClipInsert(track: _int(v, "track", 0)?, clip: clip))
+    if op == "clip.split":
+        val _ = _fields(v, ["op", "id", "frame", "right_id"])?
+        return Ok(MediaEdit.ClipSplit(id: _id(v, "id")?, frame: _int(v, "frame", 0)?, right_id: _id(v, "right_id")?))
+    if op == "clip.trim_in":
+        val _ = _fields(v, ["op", "id", "source_frame"])?
+        return Ok(MediaEdit.ClipTrimIn(id: _id(v, "id")?, source_frame: _int(v, "source_frame", 0)?))
+    if op == "clip.trim_out":
+        val _ = _fields(v, ["op", "id", "source_frame"])?
+        return Ok(MediaEdit.ClipTrimOut(id: _id(v, "id")?, source_frame: _int(v, "source_frame", 0)?))
+    if op == "clip.move":
+        val _ = _fields(v, ["op", "id", "track", "start"])?
+        return Ok(MediaEdit.ClipMove(id: _id(v, "id")?, track: _int(v, "track", 0)?, start: _int(v, "start", 0)?))
+    if op == "clip.ripple_delete":
+        val _ = _fields(v, ["op", "id"])?
+        return Ok(MediaEdit.ClipRippleDelete(id: _id(v, "id")?))
+    if op == "audio.add":
+        val _ = _fields(v, ["op", "id", "source"])?
+        val source = _text(v, "source")?
+        if not safe_relative_path(source):
+            return Err(_bad("source must be a path inside the project"))
+        return Ok(MediaEdit.AudioAdd(id: _id(v, "id")?, source: source))
+    if op == "audio.gain":
+        val _ = _fields(v, ["op", "id", "db"])?
+        return Ok(MediaEdit.AudioGain(id: _id(v, "id")?, db: _number(v, "db", -120.0, 12.0)?))
+    Err(_bad("unknown edit '{op}'"))
+
+fn _body(v: JsonValue, op: text) -> Result<RequestBody, MediaError>:
+    val head = ["v", "op", "project", "request"]
+    if op == "media.describe":
+        val _ = _fields(v, head)?
+        return Ok(RequestBody.Describe)
+    if op == "media.query":
+        val _ = _fields(v, head + ["at", "frame"])?
+        return Ok(RequestBody.Query(at: _int(v, "at", 0)?, frame: _int(v, "frame", 0)?))
+    if op == "media.sample":
+        val _ = _fields(v, head + ["at", "layer", "x", "y"])?
+        val layer = _text(v, "layer")?
+        if layer != "*" and not valid_id(layer):
+            return Err(_bad("layer must be an ID, or * for the flattened canvas"))
+        return Ok(RequestBody.Sample(at: _int(v, "at", 0)?, layer: layer, x: _int(v, "x", 0)?, y: _int(v, "y", 0)?))
+    if op == "media.plan":
+        val _ = _fields(v, head + ["base", "edits"])?
+        val base = _int(v, "base", 0)?
+        var edits: [MediaEdit] = []
+        for e in _list(v, "edits", MAX_EDITS)?:
+            edits.push(_edit(e)?)
+        return Ok(RequestBody.Plan(base: base, edits: edits))
+    if op == "media.preview":
+        val _ = _fields(v, head + ["base", "plan", "frames"])?
+        var frames: [i64] = []
+        for f in _list(v, "frames", MAX_FRAMES)?:
+            frames.push(_int_of(f, "frame", 0)?)
+        return Ok(RequestBody.Preview(base: _int(v, "base", 0)?, plan: _id(v, "plan")?, frames: frames))
+    if op == "media.apply":
+        val _ = _fields(v, head + ["base", "plan"])?
+        return Ok(RequestBody.Apply(base: _int(v, "base", 0)?, plan: _id(v, "plan")?))
+    if op == "media.history":
+        val _ = _fields(v, head + ["base", "action", "commit"])?
+        val action = _text(v, "action")?
+        if action != "undo" and action != "redo":
+            return Err(_bad("action must be undo or redo"))
+        return Ok(RequestBody.History(base: _int(v, "base", 0)?, action: action, commit: _id(v, "commit")?))
+    Err(_bad("unknown operation '{op}'"))
+
+pub fn request_parse(line: text) -> Result<JsonValue, MediaError>:
+    """Parse one bounded JSON line; duplicate keys are refused."""
+    match json_parse_value_strict_bounded(line, JsonParseLimits(max_source_bytes: 1048576, max_tokens: 65536, max_depth: 16)):
+        case Err(e): Err(_bad(e))
+        case Ok(v): Ok(v)
+
+pub fn request_decode(v: JsonValue) -> Result<Request, MediaError>:
+    """Check a parsed line against the protocol and type it."""
+    if _int(v, "v", 0)? != 1:
+        return Err(_bad("v must be 1"))
+    val op = _text(v, "op")?
+    val body = _body(v, op)?
+    Ok(Request(project: _id(v, "project")?, id: _id(v, "request")?, body: body))

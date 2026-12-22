@@ -1,0 +1,139 @@
+# The media project: one value that holds every editable part.
+#
+# Edits never mutate a project in place; they produce a new value. Time is in
+# integer frames at the exact rate fps_num / fps_den.
+
+use std.common.drawing.document.{DrawingDocument, DrawingLayer}
+use std.common.media.timecode.{frame_to_audio_sample}
+use std.common.media.timeline.{Clip, Timeline, timeline_new}
+use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+
+# A canvas layer under the stable text ID that people and scripts use
+pub struct LayerRef:
+    id: text
+    layer_id: i64
+
+pub struct CurveKey:
+    frame: i64
+    value: f64
+
+pub struct Curve:
+    id: text
+    property: text
+    keys: [CurveKey]
+
+pub struct AudioTrack:
+    id: text
+    gain_db: f64
+    # WAV file, relative to the project folder; empty = no source yet
+    source: text
+
+pub struct MediaProject:
+    name: text
+    revision: i64
+    fps_num: i64
+    fps_den: i64
+    sample_rate: i64
+    duration_frames: i64
+    canvas: DrawingDocument
+    layers: [LayerRef]
+    locked: [text]
+    curves: [Curve]
+    timeline: Timeline
+    audio: [AudioTrack]
+
+pub struct ProjectSettings:
+    name: text
+    width: i64
+    height: i64
+    fps_num: i64
+    fps_den: i64
+    sample_rate: i64
+    duration_frames: i64
+
+pub val MAX_CANVAS_SIDE: i64 = 16384
+pub val MAX_CANVAS_PIXELS: i64 = 67108864
+
+pub fn project_new(s: ProjectSettings) -> Result<MediaProject, MediaError>:
+    """Create an empty project whose canvas has one transparent layer, L-background."""
+    if s.width < 1 or s.height < 1 or s.width > MAX_CANVAS_SIDE or s.height > MAX_CANVAS_SIDE or s.width * s.height > MAX_CANVAS_PIXELS:
+        return Err(media_error(MediaErrorKind.Range, "canvas {s.width}x{s.height} is outside 1x1 to 16384x16384 or over 64 megapixels"))
+    if s.sample_rate < 1 or s.sample_rate > 768000 or s.duration_frames < 1:
+        return Err(media_error(MediaErrorKind.Range, "sample rate and duration must be positive"))
+    match timeline_new(s.fps_num, s.fps_den, ["V1"]):
+        case Err(e): Err(media_error(MediaErrorKind.Range, e.message()))
+        case Ok(timeline):
+            Ok(MediaProject(
+                name: s.name, revision: 0,
+                fps_num: s.fps_num, fps_den: s.fps_den,
+                sample_rate: s.sample_rate, duration_frames: s.duration_frames,
+                canvas: DrawingDocument.create(s.width.to_i32(), s.height.to_i32()),
+                layers: [LayerRef(id: "L-background", layer_id: 0)],
+                locked: [], curves: [], timeline: timeline, audio: []
+            ))
+
+impl MediaProject:
+    fn layer(id: text) -> DrawingLayer?:
+        """The canvas layer behind a stable ID."""
+        for r in self.layers:
+            if r.id == id:
+                for l in self.canvas.layers:
+                    if l.layer_id == r.layer_id:
+                        return Some(l)
+        None
+
+    fn curve(id: text, property: text) -> Curve?:
+        for c in self.curves:
+            if c.id == id and c.property == property:
+                return Some(c)
+        None
+
+    fn audio_track(id: text) -> AudioTrack?:
+        for a in self.audio:
+            if a.id == id:
+                return Some(a)
+        None
+
+    fn clip(id: text) -> Clip?:
+        for t in self.timeline.tracks:
+            for c in t.clips:
+                if c.id == id:
+                    return Some(c)
+        None
+
+    fn sample_at(frame: i64) -> i64:
+        """First audio sample of a frame (exact rational floor)."""
+        frame_to_audio_sample(frame, self.fps_num, self.fps_den, self.sample_rate) ?? 0
+
+    fn contains_frame(frame: i64) -> bool:
+        frame >= 0 and frame < self.duration_frames
+
+pub fn curve_sample(c: Curve, frame: i64) -> f64:
+    """Linear interpolation between keys; the first and last values hold outside them."""
+    val n = c.keys.len()
+    if n == 0:
+        return 0.0
+    if frame <= c.keys[0].frame:
+        return c.keys[0].value
+    var i = 1
+    while i < n:
+        val b = c.keys[i]
+        if frame < b.frame:
+            val a = c.keys[i - 1]
+            return a.value + (b.value - a.value) * (frame - a.frame).to_f64() / (b.frame - a.frame).to_f64()
+        i = i + 1
+    c.keys[n - 1].value
+
+pub fn curve_with_key(c: Curve, key: CurveKey) -> Curve:
+    """Insert the key in frame order, replacing a key on the same frame."""
+    var keys: [CurveKey] = []
+    var placed = false
+    for k in c.keys:
+        if not placed and k.frame >= key.frame:
+            keys.push(key)
+            placed = true
+        if k.frame != key.frame:
+            keys.push(k)
+    if not placed:
+        keys.push(key)
+    Curve(id: c.id, property: c.property, keys: keys)

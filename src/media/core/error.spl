@@ -1,0 +1,44 @@
+# Domain errors of the media editor. The code text is the wire contract.
+
+pub enum MediaErrorKind:
+    Schema
+    UnknownProject
+    RequestConflict
+    StaleRevision
+    UnknownPlan
+    WrongHead
+    Locked
+    UnknownTarget
+    DuplicateId
+    Range
+    Unsupported
+    Io
+    Corrupt
+
+pub struct MediaError:
+    kind: MediaErrorKind
+    detail: text
+
+impl MediaError:
+    fn code() -> text:
+        """Stable error name used in protocol replies."""
+        match self.kind:
+            case Schema: "Schema"
+            case UnknownProject: "UnknownProject"
+            case RequestConflict: "RequestConflict"
+            case StaleRevision: "StaleRevision"
+            case UnknownPlan: "UnknownPlan"
+            case WrongHead: "WrongHead"
+            case Locked: "Locked"
+            case UnknownTarget: "UnknownTarget"
+            case DuplicateId: "DuplicateId"
+            case Range: "Range"
+            case Unsupported: "Unsupported"
+            case Io: "Io"
+            case Corrupt: "Corrupt"
+
+    fn message() -> text:
+        "{self.code()}: {self.detail}"
+
+pub fn media_error(kind: MediaErrorKind, detail: text) -> MediaError:
+    MediaError(kind: kind, detail: detail)

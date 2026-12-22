@@ -1,0 +1,105 @@
+"""
+## Purpose and audience
+The media.* service gives the results of the agent contract kit. Audience:
+people and agents that drive the editor through JSON lines.
+## Operator workflow
+simple test test/02_integration/media/contract_kit_spec.spl
+## Verification guidance and troubleshooting
+Expected values come from test/fixtures/agent_contract_kit, whose Python oracle
+is independent of this implementation. Numbers compare as numbers.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.json.value.{JsonValue, json_parse_value, json_value_field, json_value_items, json_value_as_text, json_value_as_bool, json_value_as_i64, json_value_has}
+use src.media.protocol.service.{MediaService}
+use src.media.protocol.json_out.{json_write}
+use test.support.beacon.{beacon_project, kit_rows, expected_observed, actual_observed}
+
+fn parse(line: text) -> JsonValue:
+    json_parse_value(line).unwrap()
+
+fn error_of(reply: text) -> text:
+    json_value_as_text(json_value_field(parse(reply), "error")) ?? "accepted"
+
+fn revision_of(reply: text) -> i64:
+    json_value_as_i64(json_value_field(parse(reply), "revision")) ?? -1
+
+describe "the Beacon editing session":
+    it "answers the seven kit requests as the reference does":
+        var service = MediaService.open(beacon_project())
+        val requests = kit_rows("requests.jsonl")
+        val expected = kit_rows("expected.jsonl")
+        expect(requests.len()).to_equal(7)
+        var i = 0
+        while i < requests.len():
+            val got = parse(service.handle(requests[i]))
+            val want = parse(expected[i])
+            for key in ["ok", "request", "revision", "plan", "changes", "commit", "undone", "quality"]:
+                if json_value_has(want, key):
+                    expect(json_write(json_value_field(got, key))).to_equal(json_write(json_value_field(want, key)))
+            if json_value_has(want, "observed"):
+                expect(actual_observed(json_value_field(got, "observed"))).to_equal(expected_observed(json_value_field(want, "observed")))
+            if json_value_has(want, "samples"):
+                val a = json_value_items(json_value_field(got, "samples"))
+                val b = json_value_items(json_value_field(want, "samples"))
+                expect(a.len()).to_equal(b.len())
+                var k = 0
+                while k < b.len():
+                    expect(actual_observed(a[k])).to_equal(expected_observed(b[k]))
+                    k = k + 1
+            i = i + 1
+
+    it "refuses the fifteen kit cases by name and changes nothing":
+        val cases = kit_rows("rejections.jsonl")
+        expect(cases.len()).to_equal(15)
+        for row in cases:
+            val c = parse(row)
+            var service = MediaService.open(beacon_project())
+            val reply = service.handle(json_write(json_value_field(c, "request")))
+            expect(error_of(reply)).to_equal(json_value_as_text(json_value_field(c, "expected_error")) ?? "")
+            expect(service.session.project.revision).to_equal(41)
+            expect(service.session.done.len()).to_equal(0)
+            expect(service.session.plans.len()).to_equal(0)
+            expect(service.receipts.len()).to_equal(0)
+
+describe "a repeated or conflicting request":
+    it "returns the stored reply without a second commit, even after undo":
+        var service = MediaService.open(beacon_project())
+        val q = kit_rows("requests.jsonl")
+        service.handle(q[0])
+        service.handle(q[1])
+        service.handle(q[2])
+        val applied = service.handle(q[3])
+        expect(service.handle(q[3])).to_equal(applied)
+        expect(service.session.done.len()).to_equal(1)
+        expect(service.session.project.revision).to_equal(42)
+        expect(error_of(service.handle(q[3].replace("p-q2", "other")))).to_equal("RequestConflict")
+        expect(error_of(service.handle(q[3].replace("\"q4\"", "\"retry\"")))).to_equal("StaleRevision")
+        expect(error_of(service.handle(q[3].replace("\"q4\"", "\"retry2\"").replace("41", "42")))).to_equal("StaleRevision")
+        service.handle(q[4])
+        service.handle(q[5])
+        expect(service.handle(q[3])).to_equal(applied)
+        expect(service.session.project.revision).to_equal(43)
+
+    it "keeps working after three edits of a locked layer":
+        var service = MediaService.open(beacon_project())
+        val good = '{"op":"layer.opacity","id":"L-title","value":0.5}'
+        val locked = '{"op":"layer.opacity","id":"L-locked","value":0.5}'
+        for n in ["1", "2", "3"]:
+            val reply = service.handle(plan_line("x" + n, good + "," + locked))
+            expect(error_of(reply)).to_equal("Locked")
+            expect(json_value_as_i64(json_value_field(parse(reply), "index")) ?? -1).to_equal(1)
+        expect(json_value_as_bool(json_value_field(parse(service.handle(plan_line("x4", good))), "ok")) ?? false).to_equal(true)
+
+    it "redoes an undone commit and refuses the wrong one":
+        var service = MediaService.open(beacon_project())
+        val q = kit_rows("requests.jsonl")
+        for n in [1, 3, 5]:
+            service.handle(q[n])
+        val redo = q[5].replace("undo", "redo").replace("42", "43")
+        expect(error_of(service.handle(redo.replace("q6", "r1").replace("c-q4", "c-zz")))).to_equal("WrongHead")
+        expect(revision_of(service.handle(redo.replace("q6", "r2")))).to_equal(44)
+        expect(service.session.project.audio[0].gain_db).to_equal(-6.0)
+
+fn plan_line(request: text, edits: text) -> text:
+    '{"v":1,"op":"media.plan","project":"beacon","base":41,"request":"' + request + '","edits":[' + edits + ']}'

@@ -1,0 +1,70 @@
+# Loads the Beacon fixture into a MediaProject and maps replies to its labels.
+
+use std.common.json.value.{JsonValue, json_parse_value, json_value_field, json_value_keys, json_value_items, json_value_as_number, json_value_as_text}
+use std.common.media.timeline.{Clip, edit_insert, timeline_apply}
+use std.nogc_sync_mut.io_runtime.{read_file_text_result}
+use src.media.core.project.{MediaProject, ProjectSettings, LayerRef, Curve, CurveKey, AudioTrack, project_new}
+
+pub val KIT: text = "test/fixtures/agent_contract_kit/"
+
+pub fn kit_rows(name: text) -> [text]:
+    var out: [text] = []
+    for line in read_file_text_result(KIT + name).unwrap().split("\n"):
+        if line.trim() != "":
+            out.push(line)
+    out
+
+fn _i(v: JsonValue) -> i64:
+    (json_value_as_number(v) ?? -1.0).to_i64()
+
+pub fn beacon_project() -> MediaProject:
+    val j = json_parse_value(read_file_text_result(KIT + "beacon.json").unwrap()).unwrap()
+    var p = project_new(ProjectSettings(name: json_value_as_text(json_value_field(j, "project")) ?? "", width: 4, height: 4,
+        fps_num: _i(json_value_field(j, "fps_num")), fps_den: _i(json_value_field(j, "fps_den")),
+        sample_rate: _i(json_value_field(j, "sample_rate")), duration_frames: _i(json_value_field(j, "duration_frames")))).unwrap()
+    p.revision = _i(json_value_field(j, "revision"))
+    for id in json_value_keys(json_value_field(j, "layers")):
+        p.layers.push(LayerRef(id: id, layer_id: p.canvas.next_layer_id))
+        p.canvas = p.canvas.add_layer(id)
+    for x in json_value_items(json_value_field(j, "locked")):
+        p.locked.push(json_value_as_text(x) ?? "")
+    val curves = json_value_field(j, "curves")
+    for id in json_value_keys(curves):
+        var keys: [CurveKey] = []
+        for k in json_value_items(json_value_field(curves, id)):
+            val pair = json_value_items(k)
+            keys.push(CurveKey(frame: _i(pair[0]), value: json_value_as_number(pair[1]) ?? -1.0))
+        p.curves.push(Curve(id: id, property: "yaw_deg", keys: keys))
+    val clips = json_value_field(j, "clips")
+    for id in json_value_keys(clips):
+        val program = json_value_items(json_value_field(json_value_field(clips, id), "program"))
+        val source = json_value_items(json_value_field(json_value_field(clips, id), "source"))
+        val clip = Clip(id: id, source: "cam.y4m", start: _i(program[0]), source_in: _i(source[0]), source_out: _i(source[1]), source_duration: _i(source[1]))
+        p.timeline = timeline_apply(p.timeline, edit_insert(0, clip)).unwrap()
+    val gains = json_value_field(j, "gain_db")
+    for id in json_value_keys(gains):
+        p.audio.push(AudioTrack(id: id, gain_db: json_value_as_number(json_value_field(gains, id)) ?? -1.0, source: ""))
+    p
+
+fn _num(v: JsonValue) -> text:
+    "{json_value_as_number(v) ?? -99999.0}"
+
+fn _range(v: JsonValue) -> text:
+    val xs = json_value_items(v)
+    "{_num(xs[0])}..{_num(xs[1])}"
+
+fn _clip_text(clips: JsonValue) -> text:
+    var out: [text] = []
+    for id in json_value_keys(clips):
+        val c = json_value_field(clips, id)
+        out.push("{id} {_range(json_value_field(c, \"program\"))} {_range(json_value_field(c, \"source\"))}")
+    out.join(" | ")
+
+pub fn expected_observed(o: JsonValue) -> text:
+    "f{_num(json_value_field(o, \"frame\"))} s{_num(json_value_field(o, \"sample_frame\"))} yaw{_num(json_value_field(o, \"yaw_deg\"))} op{_num(json_value_field(o, \"title_opacity\"))} m{_num(json_value_field(o, \"music_gain_db\"))} v{_num(json_value_field(o, \"voice_gain_db\"))} {_clip_text(json_value_field(o, \"clips\"))}"
+
+pub fn actual_observed(o: JsonValue) -> text:
+    val gains = json_value_field(o, "gain_db")
+    val yaw = json_value_field(json_value_items(json_value_field(o, "curves"))[0], "value")
+    val title = json_value_field(json_value_field(json_value_field(o, "layers"), "L-title"), "opacity")
+    "f{_num(json_value_field(o, \"frame\"))} s{_num(json_value_field(o, \"sample_frame\"))} yaw{_num(yaw)} op{_num(title)} m{_num(json_value_field(gains, \"A-music\"))} v{_num(json_value_field(gains, \"A-voice\"))} {_clip_text(json_value_field(o, \"clips\"))}"

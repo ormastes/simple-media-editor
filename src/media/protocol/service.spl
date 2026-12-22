@@ -1,0 +1,177 @@
+# media.* service: one JSON request line in, one JSON reply line out.
+#
+# A repeated request ID returns its stored reply; the same ID with another body
+# is a conflict. Refusals change nothing and are not stored.
+
+use std.common.json.value.{JsonValue}
+use std.common.drawing.composite.{flatten_document}
+use std.common.drawing.pixel.{rgba8_unpack}
+use src.media.contract.{media_workspaces}
+use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+use src.media.core.project.{MediaProject, curve_sample}
+use src.media.core.session.{MediaSession}
+use src.media.protocol.request.{Request, RequestBody, request_parse, request_decode}
+use src.media.protocol.json_out.{json_object, json_write, json_canonical}
+
+pub val MAX_RECEIPTS: i64 = 1024
+
+pub struct Receipt:
+    request: text
+    body: text
+    reply: text
+
+pub class MediaService:
+    session: MediaSession
+    receipts: [Receipt]
+
+fn _refusal(e: MediaError, revision: i64, index: i64) -> text:
+    var pairs = [("ok", JsonValue.Bool(false)), ("error", JsonValue.Str(e.code())), ("detail", JsonValue.Str(e.detail))]
+    if index >= 0:
+        pairs.push(("index", JsonValue.Int(index)))
+    pairs.push(("revision", JsonValue.Int(revision)))
+    json_write(json_object(pairs))
+
+pub fn observe(p: MediaProject, frame: i64) -> Result<JsonValue, MediaError>:
+    """Model values of a project at one frame."""
+    if not p.contains_frame(frame):
+        return Err(media_error(MediaErrorKind.Range, "frame {frame} is outside 0 to {p.duration_frames - 1}"))
+    var layers: [(text, JsonValue)] = []
+    for r in p.layers:
+        if val Some(l) = p.layer(r.id):
+            val opacity = match p.curve(r.id, "opacity"):
+                case Some(c): curve_sample(c, frame)
+                case None: l.opacity
+            layers.push((r.id, json_object([("opacity", JsonValue.Float(opacity)), ("visible", JsonValue.Bool(l.visible))])))
+    var curves: [JsonValue] = []
+    for c in p.curves:
+        curves.push(json_object([("id", JsonValue.Str(c.id)), ("property", JsonValue.Str(c.property)), ("value", JsonValue.Float(curve_sample(c, frame)))]))
+    var gains: [(text, JsonValue)] = []
+    for a in p.audio:
+        gains.push((a.id, JsonValue.Float(a.gain_db)))
+    var clips: [(text, JsonValue)] = []
+    var track: i64 = 0
+    for t in p.timeline.tracks:
+        for c in t.clips:
+            clips.push((c.id, json_object([
+                ("track", JsonValue.Int(track)),
+                ("program", JsonValue.Array([JsonValue.Int(c.start), JsonValue.Int(c.start + c.source_out - c.source_in)])),
+                ("source", JsonValue.Array([JsonValue.Int(c.source_in), JsonValue.Int(c.source_out)]))])))
+        track = track + 1
+    Ok(json_object([
+        ("frame", JsonValue.Int(frame)), ("sample_frame", JsonValue.Int(p.sample_at(frame))),
+        ("layers", json_object(layers)), ("curves", JsonValue.Array(curves)),
+        ("gain_db", json_object(gains)), ("clips", json_object(clips))]))
+
+pub fn sample_pixel(p: MediaProject, layer: text, x: i64, y: i64) -> Result<i64, MediaError>:
+    """One RGBA word of a layer, or of the flattened canvas when layer is *."""
+    val w = p.canvas.width.to_i64()
+    if x < 0 or y < 0 or x >= w or y >= p.canvas.height.to_i64():
+        return Err(media_error(MediaErrorKind.Range, "pixel {x},{y} is outside the canvas"))
+    if layer == "*":
+        match flatten_document(p.canvas):
+            case Err(e): return Err(media_error(MediaErrorKind.Corrupt, e.message()))
+            case Ok(words): return Ok(words[y * w + x])
+    match p.layer(layer):
+        case Some(l): Ok(l.pixels[y * w + x])
+        case None: Err(media_error(MediaErrorKind.UnknownTarget, "no layer '{layer}' in this project"))
+
+impl MediaService:
+    static fn open(project: MediaProject) -> MediaService:
+        MediaService(session: MediaSession.open(project), receipts: [])
+
+    me handle(line: text) -> text:
+        """Answer one request line."""
+        val revision = self.session.project.revision
+        match request_parse(line):
+            case Err(e): _refusal(e, revision, -1)
+            case Ok(v):
+                match request_decode(v):
+                    case Err(e): _refusal(e, revision, -1)
+                    case Ok(q): self._answer(q, json_canonical(v))
+
+    me _answer(q: Request, body: text) -> text:
+        val p = self.session.project
+        if q.project != p.name:
+            return _refusal(media_error(MediaErrorKind.UnknownProject, "this session edits '{p.name}'"), p.revision, -1)
+        for r in self.receipts:
+            if r.request == q.id:
+                if r.body != body:
+                    return _refusal(media_error(MediaErrorKind.RequestConflict, "request '{q.id}' was used with other content"), p.revision, -1)
+                return r.reply
+        match self._run(q):
+            case Err(f): _refusal(f.0, p.revision, f.1)
+            case Ok(fields):
+                val reply = json_write(json_object([("ok", JsonValue.Bool(true)), ("request", JsonValue.Str(q.id)),
+                    ("revision", JsonValue.Int(self.session.project.revision))] + fields))
+                self._store(Receipt(request: q.id, body: body, reply: reply))
+                reply
+
+    me _store(r: Receipt):
+        if self.receipts.len() >= MAX_RECEIPTS:
+            var kept: [Receipt] = []
+            var i = MAX_RECEIPTS / 4
+            while i < self.receipts.len():
+                kept.push(self.receipts[i])
+                i = i + 1
+            self.receipts = kept
+        self.receipts.push(r)
+
+    me _run(q: Request) -> Result<[(text, JsonValue)], (MediaError, i64)>:
+        match q.body:
+            case Describe: Ok(_describe())
+            case Query(at, frame):
+                match self._at(at):
+                    case Err(e): Err((e, -1))
+                    case Ok(p):
+                        match observe(p, frame):
+                            case Err(e): Err((e, -1))
+                            case Ok(o): Ok([("observed", o)])
+            case Sample(at, layer, x, y):
+                match self._at(at):
+                    case Err(e): Err((e, -1))
+                    case Ok(p):
+                        match sample_pixel(p, layer, x, y):
+                            case Err(e): Err((e, -1))
+                            case Ok(word):
+                                val c = rgba8_unpack(word)
+                                Ok([("rgba", JsonValue.Array([JsonValue.Int(c.r), JsonValue.Int(c.g), JsonValue.Int(c.b), JsonValue.Int(c.a)]))])
+            case Plan(base, edits):
+                match self.session.plan("p-" + q.id, base, edits):
+                    case Err(f): Err((f.error, f.index))
+                    case Ok(plan): Ok([("plan", JsonValue.Str(plan.id)), ("changes", JsonValue.Int(edits.len()))])
+            case Preview(base, plan, frames):
+                match self.session.preview(base, plan):
+                    case Err(e): Err((e, -1))
+                    case Ok(candidate):
+                        var samples: [JsonValue] = []
+                        for f in frames:
+                            match observe(candidate, f):
+                                case Err(e): return Err((e, -1))
+                                case Ok(o): samples.push(o)
+                        Ok([("quality", JsonValue.Str("state-only")), ("samples", JsonValue.Array(samples))])
+            case Apply(base, plan):
+                val commit = "c-" + q.id
+                match self.session.apply(base, plan, commit):
+                    case Err(e): Err((e, -1))
+                    case Ok(_): Ok([("commit", JsonValue.Str(commit))])
+            case History(base, action, commit):
+                val result = if action == "undo": self.session.undo(base, commit) else: self.session.redo(base, commit)
+                match result:
+                    case Err(e): Err((e, -1))
+                    case Ok(_): Ok([(if action == "undo": "undone" else: "redone", JsonValue.Str(commit))])
+
+    fn _at(revision: i64) -> Result<MediaProject, MediaError>:
+        val p = self.session.project
+        if revision != p.revision:
+            return Err(media_error(MediaErrorKind.StaleRevision, "the project is at revision {p.revision}, not {revision}"))
+        Ok(p)
+
+fn _describe() -> [(text, JsonValue)]:
+    var spaces: [JsonValue] = []
+    for w in media_workspaces():
+        var ops: [JsonValue] = []
+        for op in w.operations:
+            ops.push(JsonValue.Str(op))
+        spaces.push(json_object([("name", JsonValue.Str(w.name)), ("enabled", JsonValue.Bool(w.operations.len() > 0)),
+            ("operations", JsonValue.Array(ops)), ("limits", JsonValue.Str(w.limits))]))
+    [("workspaces", JsonValue.Array(spaces))]

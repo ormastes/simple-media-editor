@@ -47,3 +47,26 @@ pub fn beacon_linear_yaw_exact(frame: i64, end_frame: i64, start_deg: f64, end_d
 pub fn media_split_range_valid(start_f: i64, split_f: i64, end_f: i64) -> bool:
     """Validate a strict interior split inside a half-open range [start_f, end_f)."""
     start_f < split_f and split_f < end_f
+
+pub struct Workspace:
+    name: text
+    # Edits and commands that work today; an empty list keeps the workspace hidden
+    operations: [text]
+    # What a user might expect here and does not get yet
+    limits: text
+
+pub fn media_workspaces() -> [Workspace]:
+    """Bound operations of each workspace, in preset order."""
+    [
+        Workspace(name: "Library", operations: [], limits: "no asset browser yet"),
+        Workspace(name: "Canvas", operations: ["layer.add", "layer.opacity", "layer.visible", "layer.mask", "paint.stroke", "export-png"],
+            limits: "8-bit sRGB; round brush; no text or vector tools"),
+        Workspace(name: "3D", operations: [], limits: "no scene model yet"),
+        Workspace(name: "Animate", operations: ["animation.key"], limits: "linear keys for yaw_deg and layer opacity"),
+        Workspace(name: "Composite", operations: [], limits: "no node graph yet"),
+        Workspace(name: "Edit", operations: ["clip.insert", "clip.split", "clip.trim_in", "clip.trim_out", "clip.move", "clip.ripple_delete"],
+            limits: "no transitions or linked audio"),
+        Workspace(name: "Audio", operations: ["audio.add", "audio.gain"], limits: "no effects, recording or playback"),
+        Workspace(name: "Color", operations: ["layer.exposure"], limits: "exposure of a canvas layer only"),
+        Workspace(name: "Deliver", operations: [], limits: "no sequence export yet")
+    ]

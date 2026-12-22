@@ -1,0 +1,41 @@
+# JSON text of a JsonValue. Object keys keep their order, or are sorted for the
+# canonical form that compares a repeated request with the original.
+
+use std.common.json.serializer.{json_escape_string}
+use std.common.json.value.{JsonValue}
+
+pub fn json_object(pairs: [(text, JsonValue)]) -> JsonValue:
+    var keys: [text] = []
+    var values: [JsonValue] = []
+    for p in pairs:
+        keys.push(p.0)
+        values.push(p.1)
+    JsonValue.Object(keys: keys, values: values)
+
+fn _write(v: JsonValue, sorted: bool) -> text:
+    match v:
+        case Null: "null"
+        case Bool(b): if b: "true" else: "false"
+        case Int(i): i.to_text()
+        case Float(f): f.to_text()
+        case Str(s): "\"" + json_escape_string(s) + "\""
+        case Array(items):
+            var parts: [text] = []
+            for x in items:
+                parts.push(_write(x, sorted))
+            "[" + parts.join(",") + "]"
+        case Object(keys, values):
+            var parts: [text] = []
+            var i = 0
+            while i < keys.len():
+                parts.push("\"" + json_escape_string(keys[i]) + "\":" + _write(values[i], sorted))
+                i = i + 1
+            if sorted:
+                parts = parts.sort()
+            r"{" + parts.join(",") + r"}"
+
+pub fn json_write(v: JsonValue) -> text:
+    _write(v, false)
+
+pub fn json_canonical(v: JsonValue) -> text:
+    _write(v, true)

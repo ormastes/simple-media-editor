@@ -1,0 +1,169 @@
+# Editing session: every change is planned, then applied as one commit.
+#
+# The canvas, scripts and agents all come through this class. A plan is bound
+# to the revision it was made on; undo and redo are new revisions.
+
+use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+use src.media.core.project.{MediaProject}
+use src.media.core.edit.{MediaEdit, MediaDelta, edit_prepare, delta_apply, delta_invert}
+
+pub val MAX_PLANS: i64 = 64
+pub val MAX_COMMITS: i64 = 200
+
+pub struct EditPlan:
+    id: text
+    base: i64
+    deltas: [MediaDelta]
+
+pub struct Commit:
+    id: text
+    deltas: [MediaDelta]
+
+pub struct PlanFailure:
+    index: i64
+    error: MediaError
+
+pub class MediaSession:
+    project: MediaProject
+    plans: [EditPlan]
+    done: [Commit]
+    undone: [Commit]
+    next_gesture: i64
+
+fn _apply_all(p: MediaProject, deltas: [MediaDelta]) -> Result<MediaProject, MediaError>:
+    var cur = p
+    for d in deltas:
+        cur = delta_apply(cur, d)?
+    Ok(cur)
+
+fn _inverse(deltas: [MediaDelta]) -> [MediaDelta]:
+    var out: [MediaDelta] = []
+    var i = deltas.len() - 1
+    while i >= 0:
+        out.push(delta_invert(deltas[i]))
+        i = i - 1
+    out
+
+impl MediaSession:
+    static fn open(project: MediaProject) -> MediaSession:
+        MediaSession(project: project, plans: [], done: [], undone: [], next_gesture: 0)
+
+    fn _check_base(base: i64) -> Result<bool, MediaError>:
+        if base != self.project.revision:
+            return Err(media_error(MediaErrorKind.StaleRevision, "the project is at revision {self.project.revision}, not {base}"))
+        Ok(true)
+
+    me plan(id: text, base: i64, edits: [MediaEdit]) -> Result<EditPlan, PlanFailure>:
+        """Validate an ordered batch; each edit sees the ones before it."""
+        match self._check_base(base):
+            case Err(e): return Err(PlanFailure(index: -1, error: e))
+            case Ok(_): pass_dn
+        var candidate = self.project
+        var deltas: [MediaDelta] = []
+        var i: i64 = 0
+        for e in edits:
+            match edit_prepare(candidate, e):
+                case Err(error): return Err(PlanFailure(index: i, error: error))
+                case Ok(delta):
+                    match delta_apply(candidate, delta):
+                        case Err(error): return Err(PlanFailure(index: i, error: error))
+                        case Ok(next): candidate = next
+                    deltas.push(delta)
+            i = i + 1
+        val plan = EditPlan(id: id, base: base, deltas: deltas)
+        var plans: [EditPlan] = []
+        var skip = self.plans.len() - MAX_PLANS + 1
+        for old in self.plans:
+            if skip > 0:
+                skip = skip - 1
+            else:
+                plans.push(old)
+        plans.push(plan)
+        self.plans = plans
+        Ok(plan)
+
+    fn _plan(id: text) -> Result<EditPlan, MediaError>:
+        for p in self.plans:
+            if p.id == id:
+                if p.base != self.project.revision:
+                    return Err(media_error(MediaErrorKind.StaleRevision, "plan '{id}' was made on revision {p.base}"))
+                return Ok(p)
+        Err(media_error(MediaErrorKind.UnknownPlan, "no plan '{id}'"))
+
+    fn preview(base: i64, plan_id: text) -> Result<MediaProject, MediaError>:
+        """The project as the plan would leave it. Nothing is published."""
+        val _ = self._check_base(base)?
+        val plan = self._plan(plan_id)?
+        _apply_all(self.project, plan.deltas)
+
+    me apply(base: i64, plan_id: text, commit_id: text) -> Result<i64, MediaError>:
+        """Publish a plan as one commit and return the new revision."""
+        val _ = self._check_base(base)?
+        val plan = self._plan(plan_id)?
+        val next = _apply_all(self.project, plan.deltas)?
+        self._publish(next)
+        self.done.push(Commit(id: commit_id, deltas: plan.deltas))
+        if self.done.len() > MAX_COMMITS:
+            var kept: [Commit] = []
+            var i = 1
+            while i < self.done.len():
+                kept.push(self.done[i])
+                i = i + 1
+            self.done = kept
+        self.undone = []
+        Ok(self.project.revision)
+
+    me _publish(next: MediaProject):
+        val revision = self.project.revision + 1
+        self.project = next
+        self.project.revision = revision
+        # Stale plans stay known by name, so that their use reports StaleRevision
+        var plans: [EditPlan] = []
+        for p in self.plans:
+            plans.push(EditPlan(id: p.id, base: p.base, deltas: []))
+        self.plans = plans
+
+    me undo(base: i64, commit_id: text) -> Result<i64, MediaError>:
+        """Revert the newest commit, which the caller names."""
+        val _ = self._check_base(base)?
+        val n = self.done.len()
+        if n == 0 or self.done[n - 1].id != commit_id:
+            return Err(media_error(MediaErrorKind.WrongHead, "'{commit_id}' is not the newest commit"))
+        val commit = self.done[n - 1]
+        val next = _apply_all(self.project, _inverse(commit.deltas))?
+        self._publish(next)
+        self.done = _without_last(self.done)
+        self.undone.push(commit)
+        Ok(self.project.revision)
+
+    me redo(base: i64, commit_id: text) -> Result<i64, MediaError>:
+        """Reapply the last undone commit, which the caller names."""
+        val _ = self._check_base(base)?
+        val n = self.undone.len()
+        if n == 0 or self.undone[n - 1].id != commit_id:
+            return Err(media_error(MediaErrorKind.WrongHead, "'{commit_id}' is not the last undone commit"))
+        val commit = self.undone[n - 1]
+        val next = _apply_all(self.project, commit.deltas)?
+        self._publish(next)
+        self.undone = _without_last(self.undone)
+        self.done.push(commit)
+        Ok(self.project.revision)
+
+    me perform(edits: [MediaEdit]) -> Result<text, MediaError>:
+        """Plan and apply one interactive gesture; returns its commit ID."""
+        val n = self.next_gesture
+        self.next_gesture = n + 1
+        val base = self.project.revision
+        match self.plan("p-gesture-{n}", base, edits):
+            case Err(f): Err(f.error)
+            case Ok(plan):
+                val _ = self.apply(base, plan.id, "c-gesture-{n}")?
+                Ok("c-gesture-{n}")
+
+fn _without_last(items: [Commit]) -> [Commit]:
+    var out: [Commit] = []
+    var i = 0
+    while i < items.len() - 1:
+        out.push(items[i])
+        i = i + 1
+    out
