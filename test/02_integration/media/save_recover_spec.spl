@@ -10,6 +10,7 @@ stopped save stands for a crash at that point.
 """
 
 use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.nogc_sync_mut.io.dir_ops.{dir_list, dir_remove_all}
 use std.nogc_sync_mut.io_runtime.{dir_exists, file_delete, file_size, file_write_bytes}
 use src.media.core.caption.{Caption}
@@ -78,6 +79,23 @@ describe "reopening a saved project":
         expect(state_of(reopened.session.project)).to_equal(original)
         expect(reopened.session.project.meshes.len()).to_equal(0)
         again.close()
+
+    it "saves through a link to the project folder":
+        val dir = fresh("linked")
+        val link = "build/test/linked_here"
+        file_delete(link)
+        val first = ProjectStore.create(dir, beacon_project()).unwrap()
+        first.store.close()
+        val linked = process_run("ln", ["-s", "linked", link])
+        expect(linked.2).to_equal(0)
+        val opened = ProjectStore.open(link).unwrap()
+        opened.service.session.perform([MediaEdit.AudioGain(id: "A-music", db: -9.0)]).unwrap()
+        expect(opened.store.save(opened.service, SaveStop.Never).unwrap()).to_equal(true)
+        opened.store.close()
+        val again = ProjectStore.open(dir).unwrap()
+        expect(again.service.session.project.audio_track("A-music").unwrap().gain_db).to_equal(-9.0)
+        again.store.close()
+        file_delete(link)
 
     it "answers a repeated request from its stored reply":
         val dir = fresh("receipt")

@@ -4,14 +4,15 @@
 #   chunks/<sha256>    immutable content
 #   project.lock       held while a process edits the project
 #
-# A save writes and syncs new chunks first and replaces the root last. Until
+# A save writes and syncs new chunks and their folder first and replaces the
+# root last. Until
 # the root is replaced, reopening gives the previous revision; afterwards the
 # new one. Chunks that no root names are removed after the root is safe.
 
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use std.common.sdn.value.{SdnValue}
 use std.nogc_sync_mut.io.dir_ops.{dir_list}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes_durable, file_read_regular_no_follow_bounded_bytes, file_lock, file_unlock}
+use std.nogc_sync_mut.io.file_ops.{directory_fsync, file_atomic_write_bytes_durable, file_read_regular_no_follow_bounded_bytes, file_lock, file_unlock}
 use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_exists, file_delete, is_file}
 use src.media.core.error.{MediaError, MediaErrorKind, io_error, media_error}
 use src.media.core.project.{MediaProject}
@@ -60,7 +61,12 @@ impl ProjectStore:
             case Err(e):
                 store.close()
                 Err(e)
-            case Ok(_): Ok(OpenProject(store: store, service: service))
+            case Ok(_):
+                # The new folder is an entry of its parent
+                if not _sync_folder(dir + "/.."):
+                    store.close()
+                    return Err(io_error("cannot confirm {dir} on disk"))
+                Ok(OpenProject(store: store, service: service))
 
     static fn open(dir: text) -> Result<OpenProject, MediaError>:
         """Open the last published revision with its undo history and receipts."""
@@ -152,6 +158,9 @@ impl ProjectStore:
             if r.changed:
                 receipt_text = receipt_text + record_line([("request", SdnValue.String(r.request)), ("body", SdnValue.String(r.body)), ("reply", SdnValue.String(r.reply))])
         val receipts = self.chunks.put_text(receipt_text)?
+        # A synced file can still lose its name in a power cut until its folder is synced
+        if not _sync_folder(self.chunks.dir):
+            return Err(io_error("cannot confirm {self.chunks.dir} on disk"))
         if val SaveStop.BeforeRoot = stop:
             return Ok(false)
         val root = record_line([("format", SdnValue.String(PROJECT_FORMAT)), ("version", SdnValue.Int(PROJECT_VERSION)),
@@ -159,6 +168,8 @@ impl ProjectStore:
             ("history", SdnValue.String(history)), ("receipts", SdnValue.String(receipts))])
         if not file_atomic_write_bytes_durable(self.dir + "/project.sdn", root.bytes()):
             return Err(io_error("cannot replace {self.dir}/project.sdn"))
+        if not _sync_folder(self.dir):
+            return Err(io_error("cannot confirm {self.dir}/project.sdn on disk"))
         self.saved_revision = p.revision
         if val SaveStop.BeforeCollect = stop:
             return Ok(false)
@@ -178,6 +189,10 @@ impl ProjectStore:
             if valid_hash(name) and not live.contains_key(name):
                 file_delete(self.chunks.dir + "/" + name)
                 self.chunks.known.remove(name)
+
+fn _sync_folder(dir: text) -> bool:
+    # "/." also names the folder behind a link; the library refuses the link itself
+    directory_fsync(dir + "/.")
 
 fn _history_line(c: Commit, undone: bool) -> text:
     record_line([("id", SdnValue.String(c.id)), ("data", SdnValue.String(c.stored)), ("undone", SdnValue.Bool(undone))])
