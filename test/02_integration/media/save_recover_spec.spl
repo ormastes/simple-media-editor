@@ -162,6 +162,30 @@ describe "a damaged or busy project":
                     file_write_bytes(path, [9u8, 9u8])
             expect(ProjectStore.open(dir).unwrap_err().code()).to_equal("Corrupt")
 
+    it "reports a project that names one thing twice as Corrupt":
+        val dir = fresh("twice")
+        var p = beacon_project()
+        val last = p.canvas.layers.len() - 1
+        p.canvas.layers = p.canvas.layers + [p.canvas.layers[last]]
+        p.layers = p.layers + [p.layers[last]]
+        val made = ProjectStore.create(dir, p).unwrap()
+        made.store.close()
+        val answer = match ProjectStore.open(dir):
+            case Ok(o): "opened"
+            case Err(e): "{e.code()} {e.detail}"
+        expect(answer).to_equal("Corrupt layer '{p.layers[last].id}' is stored twice")
+
+    it "reports an active layer that does not exist as Corrupt":
+        val dir = fresh("no_active")
+        var p = beacon_project()
+        p.canvas.active_layer_id = 999
+        val made = ProjectStore.create(dir, p).unwrap()
+        made.store.close()
+        val answer = match ProjectStore.open(dir):
+            case Ok(o): "opened"
+            case Err(e): "{e.code()} {e.detail}"
+        expect(answer).to_equal("Corrupt active layer 999 does not exist")
+
     it "refuses a newer format, a second project and a missing one":
         val dir = fresh("refuse")
         val store_open = ProjectStore.create(dir, beacon_project()).unwrap()

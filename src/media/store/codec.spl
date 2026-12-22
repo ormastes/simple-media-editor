@@ -124,6 +124,45 @@ pub fn encode_state(store: ChunkStore, p: MediaProject) -> Result<text, MediaErr
         out = out + record_line([("k", _t("mesh")), ("id", _t(a.id)), ("data", _t(data))])
     Ok(out)
 
+fn _once(kind: text, ids: [text]) -> Result<i64, MediaError>:
+    """Refuse a list in which one name appears twice."""
+    var seen: {text: bool} = {}
+    for id in ids:
+        if seen.contains_key(id):
+            return Err(corrupt("{kind} '{id}' is stored twice"))
+        seen[id] = true
+    Ok(ids.len())
+
+fn _checked(p: MediaProject) -> Result<MediaProject, MediaError>:
+    """The rules an edit cannot break but a damaged file can."""
+    var numbers: [text] = []
+    var active = false
+    for l in p.canvas.layers:
+        numbers.push("{l.layer_id}")
+        if l.layer_id == p.canvas.active_layer_id:
+            active = true
+    var names: [text] = []
+    for r in p.layers:
+        names.push(r.id)
+    var clips: [text] = []
+    for t in p.timeline.tracks:
+        for c in t.clips:
+            clips.push(c.id)
+    var sounds: [text] = []
+    for a in p.audio:
+        sounds.push(a.id)
+    var meshes: [text] = []
+    for m in p.meshes:
+        meshes.push(m.id)
+    _once("layer", names)?
+    _once("layer number", numbers)?
+    _once("clip", clips)?
+    _once("audio track", sounds)?
+    _once("mesh", meshes)?
+    if not active:
+        return Err(corrupt("active layer {p.canvas.active_layer_id} does not exist"))
+    Ok(p)
+
 pub fn decode_state(store: ChunkStore, content: text) -> Result<MediaProject, MediaError>:
     val records = records_of(content)?
     if records.len() == 0 or records[0].t("k")? != "project":
@@ -187,7 +226,7 @@ pub fn decode_state(store: ChunkStore, content: text) -> Result<MediaProject, Me
             case Err(e): return Err(corrupt(e.message()))
             case Ok(next): timeline = next
     p.timeline = timeline
-    Ok(p)
+    _checked(p)
 
 fn _look_fields(store: ChunkStore, tag: text, l: LayerLook, w: i64, h: i64) -> Result<[(text, SdnValue)], MediaError>:
     val mask = _put_mask(store, l.mask, w, h)?

@@ -7,12 +7,16 @@ A native build with rc-1.0.0-rc.82 links and runs, but its arithmetic is wrong: 
 0.0 instead of 0.50. The editor now refuses to open a project in such a build. The compiler defect
 is `native_int_field_to_f64_truncates_fractions_2026-12-23` in `ormastes/simple`.
 
+Toolchain: every result below comes from the seed compiler built from `ormastes/simple` source.
+`simple run` of rc-1.0.0-rc.82 loads the app for 3.5 minutes and then stops: `rt_file_fsync` has no
+runtime binding. That release has no `simple test`, so CI builds a probe and runs no spec.
+
 | Gate | Shown | Not shown |
 |---|---|---|
 | A01 Paint | Dab, stroke, cancel, one commit per gesture (`editor_app_spec`, SDK `raster_edit_spec`) | real pointer, installed build |
 | A02 Blend | Legacy and linear results, mask, hidden layer, group opacity (SDK `raster_flatten_spec`) | groups in the app |
 | A03 Persistence | Stop at each save stage, damage, undo after reopening (`save_recover_spec`); 12 rounds of `kill -9` during saves lost no acknowledged edit; PNG decoded by separate Python code | power loss |
-| A04 Access | Kit: 7 requests and 15 refusals; pointer and script give equal pixels (`contract_kit_spec`, `editor_app_spec`) | two live windows |
+| A04 Access | Kit: 7 requests and 15 refusals, compared by value after mapping field names (see the protocol page); a second process is refused while one edits; pointer and script give equal pixels (`contract_kit_spec`, `editor_app_spec`) | two live windows |
 | A05 Photo/vector | exposure edit exists, no scenario of its own | 16-bit, RAW, vector, text |
 | A06 Mesh | import, move, add and remove face, undo, export (`deliver_spec`, `session_isolation_spec`) | UV, material, camera |
 | A07 Animation | yaw 90 at frame 72 (`contract_spec`), animated opacity in video | holds, cuts, parenting |
@@ -21,7 +25,7 @@ is `native_int_field_to_f64_truncates_fractions_2026-12-23` in `ormastes/simple`
 | A10 Video | split, trim, ripple; frame 17982 is `00:10:00;00` (`deliver_spec`) | roll, linked audio, B-frames, proxies |
 | A11 Transcript | nothing | all |
 | A12 Delivery | 288 frames and 576,000 samples per channel for 12 s, checked by separate Python code | compressed formats, color tags |
-| A13 Resilience | damaged chunk, disk write failure is reported, no partial export | devices, GPU, workers |
+| A13 Resilience | damaged chunk, repeated names, disk write failure is reported, no partial export | devices, GPU, workers |
 | A14 Packaging | newer format is refused | installation, providers |
 
 Compiler: the specs and the command line ran on the seed built from `ormastes/simple`. The

@@ -19,6 +19,23 @@ Every request has `v` (1), `op`, `project` and `request` (an ID chosen by the ca
 
 `base` and `at` must be the current revision. Unknown and missing fields are refused.
 
+### `observed`
+
+`media.query` returns one, `media.preview` one per frame in `samples`.
+
+| Field | Meaning |
+|---|---|
+| `frame`, `sample_frame` | the frame, and the audio sample at which it starts |
+| `layers` | layer ID to `opacity` (its curve at this frame, else its own value) and `visible` |
+| `curves` | list of `id`, `property`, `value` at this frame |
+| `gain_db` | audio track ID to gain |
+| `clips` | clip ID to `track`, `program` `[start, end)` and `source` `[in, out)` in frames |
+
+**This differs from the kit.** The kit's `expected.jsonl` names four values of its one project:
+`yaw_deg`, `title_opacity`, `music_gain_db` and `voice_gain_db`. A project here can hold any layer or
+track, so the values are listed by ID. `test/support/beacon.spl` maps one to the other, and
+`contract_kit_spec` compares after that mapping, not byte by byte. Refusals here also carry `detail`.
+
 ## Edits
 
 | `op` | Fields besides `op` and `id` |

@@ -16,6 +16,14 @@ Scaffolded with `simple spm create simple-media-editor --profile gui-heavy` agai
 spm install simple-media-editor --source
 ```
 
+## Status
+
+**No released compiler runs the editor yet.** It works with a compiler built from the
+`ormastes/simple` source (see [Running Locally](#running-locally)). With the released
+rc-1.0.0-rc.82, `simple run` stops at `rt_file_fsync` (no runtime binding), and `simple native-build`
+gives a program that truncates some fractions. The editor detects the second case at start and
+opens no project. No real window has been opened yet; `gui --capture` draws the same picture to a file.
+
 ## What works today
 
 | Workspace | Works | Not yet |
@@ -63,8 +71,9 @@ The request format is in [`doc/04_architecture/media_protocol_v1.md`](doc/04_arc
 
 ## Running Locally
 
-The app needs the `ormastes/simple` libraries under its own `src/`, and a compiler with
-`simple test` for the specs:
+The app needs the `ormastes/simple` libraries under its own `src/`, and the seed compiler from the
+same checkout (`cargo build --profile bootstrap` in `src/compiler_rust`, result
+`target/bootstrap/simple`). It is `simple` in all commands on this page:
 
 ```sh
 mkdir -p src/compiler
@@ -75,10 +84,6 @@ SIMPLE_JIT_SPEC_ENTRY=1 simple run test/02_integration/media/cli_spec.spl   # th
 ```
 
 Run specs both ways: compiled code has behaved differently from the interpreter.
-
-**Do not use a native build yet.** `simple native-build` of rc-1.0.0-rc.82 compiles the editor, but
-the result truncates some fractions. The editor detects this at start and opens no project. Use
-`simple run`.
 
 To run the Python agent contract oracle (requires Python 3.10+ and `jsonschema >= 4.18`):
 

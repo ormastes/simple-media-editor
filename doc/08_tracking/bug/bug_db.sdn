@@ -1,8 +1,18 @@
 bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
 
 bugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    contract_yaw_integer_precision_2026-12-23, P2, closed, "Rotation was cut to whole degrees", src/media/contract.spl, 45, test/01_unit/media/contract_spec.spl, 2026-12-23, 2026-12-23, true
+    ci_exit_status_masked_2026-12-23, P2, closed, "CI passed when a step failed", .github/workflows/ci.yml, 1, manual, 2026-12-23, 2026-12-23, true
+    native_empty_chunk_unreadable_2026-12-23, P1, closed, "Native build could not reopen a new project", src/media/store/chunk.spl, 1, test/02_integration/media/save_recover_spec.spl, 2026-12-23, 2026-12-23, true
+    compiled_layer_added_twice_2026-12-23, P1, closed, "A new layer was stored twice in compiled code", src/media/core/edit.spl, 1, test/01_unit/media/session_isolation_spec.spl, 2026-12-23, 2026-12-23, true
+    duplicate_ids_accepted_on_open_2026-12-23, P2, closed, "A project with a repeated layer ID was opened", src/media/store/codec.spl, 127, test/02_integration/media/save_recover_spec.spl, 2026-12-23, 2026-12-23, true
 
 bug_descriptions |bug_id, line_num, content|
+    contract_yaw_integer_precision_2026-12-23, 0, "Yaw between keys used whole-number division. Frame 143 gave 178 instead of 178.75."
+    ci_exit_status_masked_2026-12-23, 0, "The workflow read $_? instead of $?. A failed probe counted as passed."
+    native_empty_chunk_unreadable_2026-12-23, 0, "Native code reads an empty file as a missing one. Empty content now has no file. SDK record native_bounded_read_empty_file_reported_missing_2026-12-23."
+    compiled_layer_added_twice_2026-12-23, 0, "push used as an expression changed its source. SDK record jit_push_expression_mutates_source_2026-12-23."
+    duplicate_ids_accepted_on_open_2026-12-23, 0, "Files saved before the fix of compiled_layer_added_twice still opened. They are now refused as Corrupt."
 
 bug_fix_strategies |bug_id, line_num, content|
 
