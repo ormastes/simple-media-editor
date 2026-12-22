@@ -32,6 +32,18 @@ pub fn beacon_linear_yaw_deg(frame: i64, end_frame: i64, start_deg: i64, end_deg
         return end_deg
     start_deg + ((end_deg - start_deg) * frame) / end_frame
 
+pub fn beacon_linear_yaw_exact(frame: i64, end_frame: i64, start_deg: f64, end_deg: f64) -> f64:
+    """Sample a clamped linear yaw channel without losing sub-degree precision.
+
+    Multiplies before the single division so exact key fractions such as
+    143/144 of 180 degrees stay exact (178.75).
+    """
+    if frame <= 0 or end_frame <= 0:
+        return start_deg
+    if frame >= end_frame:
+        return end_deg
+    start_deg + (end_deg - start_deg) * frame.to_f64() / end_frame.to_f64()
+
 pub fn media_split_range_valid(start_f: i64, split_f: i64, end_f: i64) -> bool:
     """Validate a strict interior split inside a half-open range [start_f, end_f)."""
     start_f < split_f and split_f < end_f

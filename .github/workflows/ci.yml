@@ -166,26 +166,12 @@ jobs:
           }
           trap cleanup_ci EXIT
 
-          for _rel in src/lib src/compiler/00.common; do
-            _src="$PWD/_simple_stdlib/$_rel"
-            [ -e "$_src" ] || continue
-            _parent=$(dirname "$_rel")
-            if [ ! -d "$_parent" ]; then
-              mkdir -p "$_parent"
-              CREATED_DONOR_DIRS="$_parent $CREATED_DONOR_DIRS"
-            fi
-            if [ ! -e "$_rel" ]; then
-              ln -s "$_src" "$_rel"
-              CREATED_DONOR_LINKS="$_rel $CREATED_DONOR_LINKS"
-            fi
-          done
-
           run_no_crash() {
             _label=$1
             _log=$2
             shift 2
             _rc=0
-            timeout 240 "$@" >"$_log" 2>&1 || _rc=$_?
+            timeout 240 "$@" >"$_log" 2>&1 || _rc=$?
             if [ "$_rc" -eq 124 ] || [ "$_rc" -ge 128 ] || grep -Eiq "$CRASH_RE" "$_log"; then
               echo "::error::$_label crashed or timed out (rc=$_rc)"
               tail -n 30 "$_log"
@@ -198,11 +184,8 @@ jobs:
             fi
           }
 
-          echo "=== Compile check: src/media/contract.spl ==="
-          run_no_crash "Compile src/media/contract.spl" "$RUNNER_TEMP/compile.log" \
-            "$SIMPLE_BIN" compile src/media/contract.spl --format=smf -o "$RUNNER_TEMP/contract.smf"
-          echo "Compile check PASS (src/media/contract.spl)"
-
+          # The probe runs before the donor links exist: SCV admission treats a
+          # src/compiler that holds only a symlink as an empty source root.
           echo "=== Native build & execute probe (.ci-probe/native_exec_test.spl) ==="
           mkdir -p .ci-probe
           cat <<'EOF' > .ci-probe/native_exec_test.spl
@@ -228,6 +211,25 @@ jobs:
           [ -x /tmp/ci_native_probe_bin ] || { echo "::error::/tmp/ci_native_probe_bin missing or not executable" >&2; exit 1; }
           run_no_crash "Native probe exec (/tmp/ci_native_probe_bin)" "$RUNNER_TEMP/probe_exec.log" timeout 30 /tmp/ci_native_probe_bin
           cat "$RUNNER_TEMP/probe_exec.log"
+
+          for _rel in src/lib src/compiler/00.common; do
+            _src="$PWD/_simple_stdlib/$_rel"
+            [ -e "$_src" ] || continue
+            _parent=$(dirname "$_rel")
+            if [ ! -d "$_parent" ]; then
+              mkdir -p "$_parent"
+              CREATED_DONOR_DIRS="$_parent $CREATED_DONOR_DIRS"
+            fi
+            if [ ! -e "$_rel" ]; then
+              ln -s "$_src" "$_rel"
+              CREATED_DONOR_LINKS="$_rel $CREATED_DONOR_LINKS"
+            fi
+          done
+
+          echo "=== Compile check: src/media/contract.spl ==="
+          run_no_crash "Compile src/media/contract.spl" "$RUNNER_TEMP/compile.log" \
+            "$SIMPLE_BIN" compile src/media/contract.spl --format=smf -o "$RUNNER_TEMP/contract.smf"
+          echo "Compile check PASS (src/media/contract.spl)"
 
           if "$SIMPLE_BIN" --help 2>&1 | grep -Eq '^[[:space:]]*(simple )?test[[:space:]]'; then
             run_no_crash "Representative test (test/01_unit/media/contract_spec.spl)" "$RUNNER_TEMP/test.log" \

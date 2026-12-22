@@ -3,6 +3,7 @@ use src.media.contract.{
     media_workspace_presets,
     beacon_frame_to_sample,
     beacon_linear_yaw_deg,
+    beacon_linear_yaw_exact,
     media_split_range_valid
 }
 
@@ -46,6 +47,19 @@ describe "Beacon linear yaw interpolation":
 
     it "returns start_deg when end_frame is non-positive":
         expect(beacon_linear_yaw_deg(10, 0, 15, 180)).to_equal(15)
+
+describe "Beacon yaw keeps sub-degree precision":
+    # oracle: 180 * 143 / 144 = 178.75 (test/fixtures/agent_contract_kit/expected.jsonl, frame 143)
+    it "samples frame 143 as 178.75 degrees instead of truncating to 178":
+        expect(beacon_linear_yaw_exact(143, 144, 0.0, 180.0)).to_equal(178.75)
+
+    # oracle: 180 / 144 = 1.25 and 90 - 180/144 = 88.75; descending mirrors ascending
+    it "keeps fractions on both directions and holds outside the key range":
+        expect(beacon_linear_yaw_exact(1, 144, 0.0, 180.0)).to_equal(1.25)
+        expect(beacon_linear_yaw_exact(1, 144, 180.0, 0.0)).to_equal(178.75)
+        expect(beacon_linear_yaw_exact(-5, 144, 0.0, 180.0)).to_equal(0.0)
+        expect(beacon_linear_yaw_exact(287, 144, 0.0, 180.0)).to_equal(180.0)
+        expect(beacon_linear_yaw_exact(10, 0, 15.0, 180.0)).to_equal(15.0)
 
 describe "half-open clip split validation":
     it "accepts strict interior splits and rejects boundary or inverted splits":

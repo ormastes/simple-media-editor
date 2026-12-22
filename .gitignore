@@ -6,3 +6,7 @@ build/
 .DS_Store
 _simple_stdlib/
 .ci-probe/
+
+# local SDK links (README: Running Locally)
+/src/lib
+/src/compiler
