@@ -13,6 +13,9 @@ use src.media.store.record.{corrupt}
 pub val TILE_PX: i64 = 256
 pub val MAX_CHUNK_BYTES: i64 = 268435456
 
+# The name of empty content, which needs no file
+val EMPTY: text = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
 pub class ChunkStore:
     dir: text
     # Hashes known to be on disk
@@ -47,6 +50,8 @@ impl ChunkStore:
 
     me put(bytes: [u8]) -> Result<text, MediaError>:
         """Store bytes durably and return their name."""
+        if bytes.len() == 0:
+            return Ok(EMPTY)
         if bytes.len() > MAX_CHUNK_BYTES:
             return Err(media_error(MediaErrorKind.Io, "a chunk of {bytes.len()} bytes is over the limit"))
         val name = hash_name(bytes)
@@ -64,6 +69,8 @@ impl ChunkStore:
 
     me get(name: text) -> Result<[u8], MediaError>:
         """Read a chunk and prove that its content is unchanged."""
+        if name == EMPTY:
+            return Ok([])
         if not valid_hash(name):
             return Err(corrupt("'{name}' is not a chunk name"))
         match file_read_regular_no_follow_bounded_bytes(self.dir + "/" + name, MAX_CHUNK_BYTES):

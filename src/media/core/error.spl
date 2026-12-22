@@ -14,6 +14,8 @@ pub enum MediaErrorKind:
     Unsupported
     Io
     Corrupt
+    # Wrong command line; never sent to a protocol client
+    Usage
 
 pub struct MediaError:
     kind: MediaErrorKind
@@ -36,6 +38,7 @@ impl MediaError:
             case Unsupported: "Unsupported"
             case Io: "Io"
             case Corrupt: "Corrupt"
+            case Usage: "Usage"
 
     fn message() -> text:
         "{self.code()}: {self.detail}"

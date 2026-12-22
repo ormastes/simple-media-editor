@@ -1,0 +1,43 @@
+# Refuses to edit with a build that computes wrong numbers.
+#
+# The native compiler of release rc-1.0.0-rc.82 truncates some fractions to
+# whole numbers without any message. An editor would save the damage, so the
+# command line runs this check first. It takes a few microseconds.
+
+struct Probe:
+    frame: i64
+    value: f64
+
+fn _between(a: Probe, b: Probe, frame: i64) -> f64:
+    a.value + (b.value - a.value) * (frame - a.frame).to_f64() / (b.frame - a.frame).to_f64()
+
+fn _half(p: Probe) -> f64:
+    val third = p.frame / 9
+    third.to_f64() / 2.0
+
+fn _pass<T>(r: Result<T, text>) -> Result<T, text>:
+    match r:
+        case Ok(v): Ok(v)
+        case Err(e): Err(e)
+
+fn _whole(n: i64) -> Result<i64, text>:
+    Ok(n)
+
+fn _generic(n: i64) -> i64:
+    match _pass(_whole(n)):
+        case Ok(v): v
+        case Err(_): -1
+
+pub fn wrong_numbers() -> text:
+    """Empty when arithmetic is right, else what went wrong."""
+    # 72 of 288 frames is a quarter; 63 / 9 / 2 is 3.5
+    val quarter = _between(Probe(frame: 0, value: 0.0), Probe(frame: 288, value: 1.0), 72)
+    if "{quarter}" != "0.25":
+        return "a quarter came out as {quarter}"
+    val half = _half(Probe(frame: 63, value: 0.0))
+    if "{half}" != "3.5":
+        return "3.5 came out as {half}"
+    val same = _generic(576)
+    if same != 576:
+        return "576 came out as {same}"
+    ""

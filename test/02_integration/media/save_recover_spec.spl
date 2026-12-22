@@ -11,7 +11,7 @@ stopped save stands for a crash at that point.
 
 use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.io.dir_ops.{dir_list, dir_remove_all}
-use std.nogc_sync_mut.io_runtime.{dir_exists, file_delete, file_write_bytes}
+use std.nogc_sync_mut.io_runtime.{dir_exists, file_delete, file_size, file_write_bytes}
 use src.media.core.edit.{MediaEdit}
 use src.media.core.project.{MediaProject}
 use src.media.protocol.service.{MediaService, sample_pixel, observe}
@@ -87,6 +87,19 @@ describe "reopening a saved project":
         expect(sample_pixel(reopened.session.project, "L-title", 1, 1).unwrap()).to_equal(4278190335)
         expect(reopened.handle(UNDO)).to_contain("\"undone\":\"c-s2\"")
         expect(sample_pixel(reopened.session.project, "L-title", 1, 1).unwrap()).to_equal(0)
+        again.close()
+
+    it "keeps no file for an empty history":
+        # Native code reads an empty file as a missing one
+        val dir = fresh("empty")
+        val store_open = ProjectStore.create(dir, beacon_project()).unwrap()
+        val store = store_open.store
+        store.close()
+        for entry in dir_list(dir + "/chunks"):
+            expect(file_size(dir + "/chunks/" + (entry.split("/").last() ?? "")) > 0).to_equal(true)
+        val again_open = ProjectStore.open(dir).unwrap()
+        val again = again_open.store
+        expect(again_open.service.session.done.len()).to_equal(0)
         again.close()
 
 describe "a save that stops half way":

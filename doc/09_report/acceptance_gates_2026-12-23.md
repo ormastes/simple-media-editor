@@ -3,6 +3,10 @@
 "Spec" means a scenario that passes in the interpreter and compiled. No gate is closed: all of
 them ask for an installed build, and the GUI parts need a real window. This host has no display.
 
+A native build with rc-1.0.0-rc.82 links and runs, but its arithmetic is wrong: opacity rendered as
+0.0 instead of 0.50. The editor now refuses to open a project in such a build. The compiler defect
+is `native_int_field_to_f64_truncates_fractions_2026-12-23` in `ormastes/simple`.
+
 | Gate | Shown | Not shown |
 |---|---|---|
 | A01 Paint | Dab, stroke, cancel, one commit per gesture (`editor_app_spec`, SDK `raster_edit_spec`) | real pointer, installed build |

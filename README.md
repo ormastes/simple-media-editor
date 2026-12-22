@@ -74,7 +74,11 @@ simple test test/                                                       # interp
 SIMPLE_JIT_SPEC_ENTRY=1 simple run test/02_integration/media/cli_spec.spl   # the same spec, compiled
 ```
 
-Run specs both ways: compiled code has behaved differently from the interpreter twice so far.
+Run specs both ways: compiled code has behaved differently from the interpreter.
+
+**Do not use a native build yet.** `simple native-build` of rc-1.0.0-rc.82 compiles the editor, but
+the result truncates some fractions. The editor detects this at start and opens no project. Use
+`simple run`.
 
 To run the Python agent contract oracle (requires Python 3.10+ and `jsonschema >= 4.18`):
 

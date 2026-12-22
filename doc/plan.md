@@ -9,12 +9,12 @@ same undoable edits.
 
 ## Milestones
 - [x] M0: contract, fixtures, audit
-- [ ] M1: real image loop. Built and tested from source; an installed build and a real window are not proven
+- [ ] M1: real image loop. Built and tested from source; the native build computes wrong numbers and no window was opened
 - [ ] M2 to M5: one real operation exists in Edit, Audio, Animate, 3D and Deliver; the rest is open
 
 ## Next
 1. Open the window on a machine with a display and `spl_winit`, and paint with a real pointer.
-2. Get an installed native build through `simple native-build`.
+2. Ship a native build once the compiler stops truncating fractions; `src/media/self_check.spl` tells when.
 3. `simple-ide --profile media` as host.
 4. Text and vector tools on the canvas (A05), then linked audio and roll (A10).
 

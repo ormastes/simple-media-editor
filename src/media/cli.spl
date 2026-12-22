@@ -4,7 +4,7 @@
 use std.nogc_sync_mut.io_runtime.{read_file_text_result}
 use std.nogc_sync_mut.sffi.diag.{stdin_read_line, stdout_flush}
 use src.media.core.edit.{MediaEdit}
-use src.media.core.error.{MediaError, MediaErrorKind, media_error}
+use src.media.core.error.{MediaError, MediaErrorKind, io_error, media_error}
 use src.media.core.project.{ProjectSettings, project_new}
 use src.media.export.deliver.{export_png, export_video, export_audio, export_obj}
 use src.media.export.frame.{FrameSource}
@@ -13,6 +13,7 @@ use src.media.gui.editor_app.{EditorApp}
 use src.media.gui.native_host.{EditorHost, capture_editor, run_editor}
 use src.media.protocol.request.{valid_id}
 use src.media.protocol.service.{MediaService}
+use src.media.self_check.{wrong_numbers}
 use src.media.store.project_store.{OpenProject, ProjectStore, SaveStop}
 
 pub val USAGE: text = """usage: simple-media-editor COMMAND --project DIR [options]
@@ -32,20 +33,11 @@ pub struct Options:
     names: [text]
     values: [text]
 
-pub enum CliError:
-    Usage(text)
-    Failed(MediaError)
-
-fn _usage(detail: text) -> CliError:
-    CliError.Usage(detail)
-
-fn _wrap<T>(r: Result<T, MediaError>) -> Result<T, CliError>:
-    match r:
-        case Ok(v): Ok(v)
-        case Err(e): Err(CliError.Failed(e))
+fn _usage(detail: text) -> MediaError:
+    media_error(MediaErrorKind.Usage, detail)
 
 impl Options:
-    static fn parse(args: [text], allowed: [text]) -> Result<Options, CliError>:
+    static fn parse(args: [text], allowed: [text]) -> Result<Options, MediaError>:
         var names: [text] = []
         var values: [text] = []
         var i = 0
@@ -70,12 +62,12 @@ impl Options:
             i = i + 1
         None
 
-    fn required(name: text) -> Result<text, CliError>:
+    fn required(name: text) -> Result<text, MediaError>:
         match self.optional(name):
             case Some(v): Ok(v)
             case None: Err(_usage("--{name} is required"))
 
-    fn number(name: text, fallback: i64) -> Result<i64, CliError>:
+    fn number(name: text, fallback: i64) -> Result<i64, MediaError>:
         match self.optional(name):
             case None: Ok(fallback)
             case Some(v):
@@ -95,7 +87,7 @@ fn _allowed(command: text) -> [text]?:
         case "gui": Some(["project", "capture"])
         case _: None
 
-fn _create(o: Options, dir: text) -> Result<text, CliError>:
+fn _create(o: Options, dir: text) -> Result<text, MediaError>:
     val name = o.required("name")?
     if not valid_id(name):
         return Err(_usage("--name may hold letters, digits, '_', '.' and '-'"))
@@ -104,8 +96,8 @@ fn _create(o: Options, dir: text) -> Result<text, CliError>:
     val settings = ProjectSettings(name: name, width: o.number("width", 0)?, height: o.number("height", 0)?,
         fps_num: o.number("fps-num", 24)?, fps_den: o.number("fps-den", 1)?,
         sample_rate: o.number("sample-rate", 48000)?, duration_frames: o.number("frames", 240)?)
-    val project = _wrap(project_new(settings))?
-    val opened: OpenProject = _wrap(ProjectStore.create(dir, project))?
+    val project = project_new(settings)?
+    val opened: OpenProject = ProjectStore.create(dir, project)?
     val store: ProjectStore = opened.store
     store.close()
     Ok("Created {dir}")
@@ -118,65 +110,65 @@ pub fn answer_line(store: ProjectStore, service: MediaService, line: text) -> Re
         store.save(service, SaveStop.Never)?
     Ok(reply)
 
-fn _run(store: ProjectStore, service: MediaService, input: text) -> Result<text, CliError>:
+fn _run(store: ProjectStore, service: MediaService, input: text) -> Result<text, MediaError>:
     if input == "-":
         var line = stdin_read_line()
         while line.is_some():
             val request = line.unwrap().trim()
             if request != "":
-                print _wrap(answer_line(store, service, request))?
+                print answer_line(store, service, request)?
                 stdout_flush()
             line = stdin_read_line()
         return Ok("")
     val content = match read_file_text_result(input):
-        case Err(_): return Err(CliError.Failed(media_error(MediaErrorKind.Io, "cannot read {input}")))
+        case Err(_): return Err(io_error("cannot read {input}"))
         case Ok(s): s
     for line in content.split("\n"):
         if line.trim() != "":
-            print _wrap(answer_line(store, service, line.trim()))?
+            print answer_line(store, service, line.trim())?
     Ok("")
 
-fn _on_project(command: text, o: Options, store: ProjectStore, service: MediaService) -> Result<text, CliError>:
+fn _on_project(command: text, o: Options, store: ProjectStore, service: MediaService) -> Result<text, MediaError>:
     val p = service.session.project
     val sources = FrameSource.at(store.dir)
     if command == "run":
         return _run(store, service, o.required("input")?)
     if command == "import-image":
         val layer = o.required("layer")?
-        val words = _wrap(image_words(o.required("input")?, p.canvas.width.to_i64(), p.canvas.height.to_i64()))?
+        val words = image_words(o.required("input")?, p.canvas.width.to_i64(), p.canvas.height.to_i64())?
         var edits: [MediaEdit] = []
         if p.layer(layer).is_none():
             if not valid_id(layer):
                 return Err(_usage("--layer may hold letters, digits, '_', '.' and '-'"))
             edits.push(MediaEdit.LayerAdd(id: layer))
         edits.push(MediaEdit.LayerPixels(id: layer, words: words))
-        val commit = _wrap(service.session.perform(edits))?
-        _wrap(store.save(service, SaveStop.Never))?
+        val commit = service.session.perform(edits)?
+        store.save(service, SaveStop.Never)?
         return Ok("Imported to {layer} as commit {commit}, revision {service.session.project.revision}")
     if command == "gui":
         val host = EditorHost.open(EditorApp.open(service, 1100, 720), store)
         match o.optional("capture"):
             case Some(path):
-                _wrap(capture_editor(host, path))?
+                capture_editor(host, path)?
                 return Ok("Wrote {path}")
             case None:
-                _wrap(run_editor(host))?
+                run_editor(host)?
                 return Ok("")
     val output = o.required("output")?
     val frame = o.number("frame", 0)?
     if command == "export-png":
-        _wrap(export_png(p, sources, frame, output))?
+        export_png(p, sources, frame, output)?
         return Ok("Wrote {output}")
     if command == "export-video":
-        val count = _wrap(export_video(p, sources, frame, o.number("count", p.duration_frames - frame)?, output))?
+        val count = export_video(p, sources, frame, o.number("count", p.duration_frames - frame)?, output)?
         return Ok("Wrote {output}: {count} frames")
     if command == "export-audio":
-        val count = _wrap(export_audio(p, store.dir, output))?
+        val count = export_audio(p, store.dir, output)?
         return Ok("Wrote {output}: {count} sample frames")
-    _wrap(export_obj(p, o.required("mesh")?, output))?
+    export_obj(p, o.required("mesh")?, output)?
     Ok("Wrote {output}")
 
-pub fn cli_execute(args: [text]) -> Result<text, CliError>:
+pub fn cli_execute(args: [text]) -> Result<text, MediaError>:
     """Run one command and return the line to print."""
     if args.len() == 0:
         return Err(_usage("a command is required"))
@@ -187,25 +179,39 @@ pub fn cli_execute(args: [text]) -> Result<text, CliError>:
     val dir = o.required("project")?
     if command == "create":
         return _create(o, dir)
-    val opened: OpenProject = _wrap(ProjectStore.open(dir))?
+    val opened: OpenProject = ProjectStore.open(dir)?
     val store: ProjectStore = opened.store
     val result = _on_project(command, o, store, opened.service)
     store.close()
     result
 
+pub fn cli_arguments(raw: [text]) -> [text]:
+    """Our own arguments. The first entry is the program or script; `simple run`
+    also passes on a "--" that separates its options from ours."""
+    var first = 1
+    if raw.len() > 1 and raw[1] == "--":
+        first = 2
+    if first >= raw.len(): [] else: raw[first:raw.len()]
+
 pub fn cli_main(args: [text]) -> i64:
     if args.len() == 1 and (args[0] == "--help" or args[0] == "help"):
         print USAGE
         return 0
+    val broken = wrong_numbers()
+    if broken != "":
+        print "error: this build computes wrong numbers ({broken}); no project was opened. See README, Running Locally."
+        return 1
     match cli_execute(args):
         case Ok(line):
             if line != "":
                 print line
             0
-        case Err(Usage(detail)):
-            print "error: {detail}\n"
-            print USAGE
-            2
-        case Err(Failed(e)):
-            print "error: {e.message()}"
-            1
+        case Err(e):
+            match e.kind:
+                case Usage:
+                    print "error: {e.detail}\n"
+                    print USAGE
+                    2
+                case _:
+                    print "error: {e.message()}"
+                    1

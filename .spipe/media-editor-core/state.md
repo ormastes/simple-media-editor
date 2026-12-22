@@ -22,4 +22,6 @@ verify-done; ship pending
 - found by looking at the captured window: a planned layer was added twice in compiled code. `list.push(x)` as an expression changes the list there. Fixed here and in the SDK.
 - found by a real export: `Result ?? default` returns a pointer in compiled code. Worked around; filed in the SDK.
 - rule since then: run each spec interpreted and compiled.
-- blocked: no display, no spl_winit library.
+- native build with rc.82: links in about 10 minutes, runs, and computes wrong fractions. `self_check.spl` refuses it.
+- evidence: 12 rounds of `kill -9` during saves, no acknowledged edit lost.
+- blocked: no display, no spl_winit library, native arithmetic.

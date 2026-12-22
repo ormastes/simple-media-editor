@@ -12,9 +12,10 @@ disk again, as separate calls would.
 use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
 use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_exists, file_exists, file_write_bytes}
-use src.media.cli.{CliError, cli_execute}
+use src.media.cli.{cli_arguments, cli_execute}
 use src.media.core.project.{ProjectSettings, project_new}
 use src.media.protocol.service.{MediaService}
+use src.media.self_check.{wrong_numbers}
 use src.media.store.project_store.{OpenProject, ProjectStore}
 
 fn fresh(name: text) -> text:
@@ -27,8 +28,7 @@ fn fresh(name: text) -> text:
 fn run(args: [text]) -> text:
     match cli_execute(args):
         case Ok(line): line
-        case Err(Usage(detail)): "usage: {detail}"
-        case Err(Failed(e)): e.code()
+        case Err(e): if e.code() == "Usage": "usage: {e.detail}" else: e.code()
 
 fn revision(dir: text) -> i64:
     val open: OpenProject = ProjectStore.open(dir).unwrap()
@@ -67,6 +67,15 @@ describe "one project over several commands":
         expect(run(["create", "--project", "build/test/n", "--name", "../x", "--width", "4", "--height", "4"])).to_contain("--name may hold")
         expect(run(["create", "--project", "build/test/n", "--name", "x", "--width", "4", "--height", "0"])).to_equal("Range")
         expect(run(["export-png", "--project", "build/test/none", "--output", "x"])).to_equal("Io")
+
+    it "drops the program name of a script and of an installed binary":
+        expect(cli_arguments(["src/main.spl", "--", "run", "--project", "p"])).to_equal(["run", "--project", "p"])
+        expect(cli_arguments(["./simple-media-editor", "run"])).to_equal(["run"])
+        expect(cli_arguments(["./simple-media-editor"])).to_equal([])
+        expect(cli_arguments([])).to_equal([])
+
+    it "opens a project only when this build computes right numbers":
+        expect(wrong_numbers()).to_equal("")
 
 describe "hostile request lines":
     it "are refused as Schema and change nothing":
