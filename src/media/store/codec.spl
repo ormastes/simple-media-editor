@@ -254,7 +254,7 @@ pub fn decode_deltas(store: ChunkStore, content: text, w: i64, h: i64) -> Result
         elif kind == "look":
             val before = _look_of(store, "before", r, w, h)?
             val after = _look_of(store, "after", r, w, h)?
-            out.push(MediaDelta.Look(layer_id: r.i("layer_id")?, before: before, after: after))
+            out.push(MediaDelta.Look(r.i("layer_id")?, before, after))
         elif kind == "add_layer":
             out.push(MediaDelta.AddLayer(ref: LayerRef(id: r.t("id")?, layer_id: r.i("layer_id")?)))
         elif kind == "remove_layer":
@@ -286,7 +286,7 @@ pub fn decode_deltas(store: ChunkStore, content: text, w: i64, h: i64) -> Result
                 else:
                     break
                 n = n + 1
-            out.push(MediaDelta.Curves(before: sides[0], after: sides[1]))
+            out.push(MediaDelta.Curves(sides[0], sides[1]))
         elif kind == "audio_before":
             var sides: [[AudioTrack]] = [[], []]
             var side = 0
@@ -299,7 +299,7 @@ pub fn decode_deltas(store: ChunkStore, content: text, w: i64, h: i64) -> Result
                 else:
                     break
                 n = n + 1
-            out.push(MediaDelta.Audio(before: sides[0], after: sides[1]))
+            out.push(MediaDelta.Audio(sides[0], sides[1]))
         else:
             return Err(corrupt("unknown change '{kind}'"))
     Ok(out)

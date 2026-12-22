@@ -81,6 +81,28 @@ describe "a PNG frame":
         file_write_bytes(dir + "/i.txt", "hello".bytes())
         expect(code_of(image_words(dir + "/i.txt", 3, 2))).to_equal("Unsupported")
 
+    it "shows masks, opacity, hidden layers and exposure":
+        val dir = fresh("look")
+        val s = session(1, 24, 1)
+        # Left column masked out, the rest at half opacity
+        s.perform([MediaEdit.LayerPixels(id: "L-background", words: filled(RED)), MediaEdit.LayerOpacity(id: "L-background", value: 0.5),
+            MediaEdit.LayerMask(id: "L-background", rect: PixelRect(x: 0, y: 0, width: 1, height: 8), coverage: 0),
+            MediaEdit.LayerAdd(id: "L-top"), MediaEdit.LayerPixels(id: "L-top", words: filled(65535)), MediaEdit.LayerVisible(id: "L-top", visible: false)]).unwrap()
+        export_png(s.project, FrameSource.at(dir), 0, dir + "/a.png").unwrap()
+        val image = decode_png_to_argb(file_read_bytes(dir + "/a.png")).unwrap()
+        expect(image.pixels[0].to_i64() / 16777216).to_equal(0)
+        expect(image.pixels[1].to_i64()).to_equal(0x80FF0000)
+        # One stop doubles linear light: sRGB 100 is 0.1274, twice that is sRGB 138 (137.6)
+        val gray = session(1, 24, 1)
+        gray.perform([MediaEdit.LayerPixels(id: "L-background", words: filled(100 * 16843008 + 255))]).unwrap()
+        gray.perform([MediaEdit.LayerExposure(id: "L-background", ev: 1.0)]).unwrap()
+        val lit = render_frame(gray.project, FrameSource.at(dir), 0).unwrap()[0] / 16777216
+        expect(lit >= 137 and lit <= 138).to_equal(true)
+
+    it "reports a folder that cannot be written":
+        val s = session(1, 24, 1)
+        expect(code_of(export_png(s.project, FrameSource.at("."), 0, "build/test/no/such/folder/a.png"))).to_equal("Io")
+
 describe "a video":
     it "holds every frame once, in order, and can be edited as a clip":
         val dir = fresh("video")
@@ -137,6 +159,24 @@ describe "a sound mix":
         expect(near(mix.samples[1] as f64, 0.375)).to_equal(true)
         expect(near(mix.samples[1998] as f64, 0.25)).to_equal(true)
         expect(mix.samples[2000] as f64).to_equal(0.0)
+
+    it "converts a source at another sample rate without changing its pitch or length":
+        val dir = fresh("resample")
+        val s = session(1, 24, 1)
+        # 1000 samples at 24 kHz: a square of 0.4 for the first half, then silence
+        var step: [f32] = []
+        var i = 0
+        while i < 1000:
+            step.push(if i < 500: 0.4 as f32 else: 0.0 as f32)
+            i = i + 1
+        file_write_bytes(dir + "/half.wav", encode_wav_f32(step, 1, 24000))
+        s.perform([MediaEdit.AudioAdd(id: "A-1", source: "half.wav")]).unwrap()
+        expect(export_audio(s.project, dir, dir + "/mix.wav").unwrap()).to_equal(2000)
+        val mix = decode_wav(file_read_bytes(dir + "/mix.wav")).unwrap()
+        # The step lies at sample 1000 of the 2000 in the output
+        expect(near(mix.samples[2 * 500] as f64, 0.4)).to_equal(true)
+        expect(near(mix.samples[2 * 1500] as f64, 0.0)).to_equal(true)
+        expect(mix.samples[2 * 990] as f64 > 0.3 and mix.samples[2 * 1010] as f64 < 0.1).to_equal(true)
 
 describe "timeline and mesh edits":
     it "ripples a trim and names drop-frame time":

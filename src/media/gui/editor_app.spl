@@ -157,7 +157,8 @@ impl EditorApp:
 
     me _step_opacity(by: f64):
         if val Some(l) = self.project().layer(self.view.layer):
-            val wanted = ((l.opacity + by) * 10.0 + 0.5).floor() / 10.0
+            val tenths: f64 = (l.opacity + by) * 10.0 + 0.5
+            val wanted = tenths.floor() / 10.0
             val value = if wanted < 0.0: 0.0 elif wanted > 1.0: 1.0 else: wanted
             if value != l.opacity:
                 self._perform([MediaEdit.LayerOpacity(id: self.view.layer, value: value)], "Opacity {value}")

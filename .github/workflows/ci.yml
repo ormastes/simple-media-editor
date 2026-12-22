@@ -54,6 +54,9 @@ jobs:
           for req in \
             src/main.spl \
             src/media/contract.spl \
+            src/media/cli.spl \
+            src/media/core/session.spl \
+            src/media/store/project_store.spl \
             test/main_spec.spl \
             test/01_unit/media/contract_spec.spl \
             doc/03_plan/simple_media_editor_research_and_implementation_plan.md \
@@ -231,11 +234,20 @@ jobs:
             "$SIMPLE_BIN" compile src/media/contract.spl --format=smf -o "$RUNNER_TEMP/contract.smf"
           echo "Compile check PASS (src/media/contract.spl)"
 
-          if "$SIMPLE_BIN" --help 2>&1 | grep -Eq '^[[:space:]]*(simple )?test[[:space:]]'; then
-            run_no_crash "Representative test (test/01_unit/media/contract_spec.spl)" "$RUNNER_TEMP/test.log" \
-              env SIMPLE_LIB="$SIMPLE_LIB" "$SIMPLE_BIN" test test/01_unit/media/contract_spec.spl --mode=interpreter
+          # A release without the test runner cannot run specs. Say so; a grep of
+          # the spec text is not a test.
+          if "$SIMPLE_BIN" test test/main_spec.spl --mode=interpreter >"$RUNNER_TEMP/test_probe.log" 2>&1; then
+            find test -name '*_spec.spl' | sort > "$RUNNER_TEMP/specs.txt"
+            while read -r spec; do
+              run_no_crash "Spec $spec" "$RUNNER_TEMP/test.log" "$SIMPLE_BIN" test "$spec" --mode=interpreter
+              # Compiled code has differed from the interpreter, so run both
+              run_no_crash "Spec $spec (compiled)" "$RUNNER_TEMP/test.log" env SIMPLE_JIT_SPEC_ENTRY=1 "$SIMPLE_BIN" run "$spec"
+              echo "PASS $spec"
+            done < "$RUNNER_TEMP/specs.txt"
+          elif grep -Eq "CORE-E-OPTIONAL-TOOL|unknown command 'test'" "$RUNNER_TEMP/test_probe.log"; then
+            echo "::warning::This compiler release has no test runner. SPECS WERE NOT RUN."
           else
-            echo "Bootstrap compiler does not expose 'simple test'; verifying test/01_unit/media/contract_spec.spl syntax/structure"
-            grep -Eq 'describe[[:space:]]+|it[[:space:]]+|fn[[:space:]]+' test/01_unit/media/contract_spec.spl
-            echo "Representative test (test/01_unit/media/contract_spec.spl): BOOTSTRAP_PRESENT_OK"
+            echo "::error::Specs failed"
+            tail -n 30 "$RUNNER_TEMP/test_probe.log"
+            exit 1
           fi

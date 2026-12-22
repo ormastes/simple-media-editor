@@ -45,6 +45,8 @@ pub struct LayerLook:
     visible: bool
     mask: [i64]
 
+# Construct Look, Curves and Audio by position: the native compiler refuses
+# their named form.
 pub enum MediaDelta:
     Nothing
     Raster(patch: RasterPatch)
@@ -192,7 +194,7 @@ fn _animate(p: MediaProject, id: text, property: text, key: CurveKey) -> Result<
             after.push(c)
     if not found:
         after.push(next)
-    Ok(MediaDelta.Curves(before: p.curves, after: after))
+    Ok(MediaDelta.Curves(p.curves, after))
 
 pub fn edit_prepare(p: MediaProject, e: MediaEdit) -> Result<MediaDelta, MediaError>:
     """Validate an edit and compute its delta. The project is not changed."""
@@ -206,14 +208,14 @@ pub fn edit_prepare(p: MediaProject, e: MediaEdit) -> Result<MediaDelta, MediaEr
             Ok(MediaDelta.AddLayer(ref: LayerRef(id: id, layer_id: p.canvas.next_layer_id)))
         case LayerOpacity(id, value):
             val l = _layer(p, id)?
-            Ok(MediaDelta.Look(layer_id: l.layer_id, before: _look(l), after: LayerLook(opacity: value, visible: l.visible, mask: l.mask)))
+            Ok(MediaDelta.Look(l.layer_id, _look(l), LayerLook(opacity: value, visible: l.visible, mask: l.mask)))
         case LayerVisible(id, visible):
             val l = _layer(p, id)?
-            Ok(MediaDelta.Look(layer_id: l.layer_id, before: _look(l), after: LayerLook(opacity: l.opacity, visible: visible, mask: l.mask)))
+            Ok(MediaDelta.Look(l.layer_id, _look(l), LayerLook(opacity: l.opacity, visible: visible, mask: l.mask)))
         case LayerMask(id, rect, coverage):
             val l = _layer(p, id)?
             val mask = _mask(p, l, rect, coverage)?
-            Ok(MediaDelta.Look(layer_id: l.layer_id, before: _look(l), after: LayerLook(opacity: l.opacity, visible: l.visible, mask: mask)))
+            Ok(MediaDelta.Look(l.layer_id, _look(l), LayerLook(opacity: l.opacity, visible: l.visible, mask: mask)))
         case LayerExposure(id, ev):
             val l = _layer(p, id)?
             _exposure(l, ev)
@@ -240,14 +242,14 @@ pub fn edit_prepare(p: MediaProject, e: MediaEdit) -> Result<MediaDelta, MediaEr
         case AudioAdd(id, source):
             if p.audio_track(id).is_some():
                 return Err(media_error(MediaErrorKind.DuplicateId, "audio track '{id}' exists"))
-            Ok(MediaDelta.Audio(before: p.audio, after: p.audio + [AudioTrack(id: id, gain_db: 0.0, source: source)]))
+            Ok(MediaDelta.Audio(p.audio, p.audio + [AudioTrack(id: id, gain_db: 0.0, source: source)]))
         case AudioGain(id, db):
             if p.audio_track(id).is_none():
                 return Err(_unknown("audio track", id))
             var after: [AudioTrack] = []
             for a in p.audio:
                 after.push(if a.id == id: AudioTrack(id: id, gain_db: db, source: a.source) else: a)
-            Ok(MediaDelta.Audio(before: p.audio, after: after))
+            Ok(MediaDelta.Audio(p.audio, after))
         case MeshAdd(id, obj):
             if p.mesh(id).is_some():
                 return Err(media_error(MediaErrorKind.DuplicateId, "mesh '{id}' exists"))
@@ -269,12 +271,12 @@ pub fn delta_invert(d: MediaDelta) -> MediaDelta:
     match d:
         case Nothing: MediaDelta.Nothing
         case Raster(patch): MediaDelta.Raster(patch: raster_invert_patch(patch))
-        case Look(id, before, after): MediaDelta.Look(layer_id: id, before: after, after: before)
+        case Look(id, before, after): MediaDelta.Look(id, after, before)
         case AddLayer(r): MediaDelta.RemoveLayer(ref: r)
         case RemoveLayer(r): MediaDelta.AddLayer(ref: r)
         case Clips(edit): MediaDelta.Clips(edit: edit_invert(edit))
-        case Curves(before, after): MediaDelta.Curves(before: after, after: before)
-        case Audio(before, after): MediaDelta.Audio(before: after, after: before)
+        case Curves(before, after): MediaDelta.Curves(after, before)
+        case Audio(before, after): MediaDelta.Audio(after, before)
         case AddMesh(a): MediaDelta.RemoveMesh(asset: a)
         case RemoveMesh(a): MediaDelta.AddMesh(asset: a)
         case Mesh(id, command): MediaDelta.Mesh(id: id, command: mesh_edit_invert(command))

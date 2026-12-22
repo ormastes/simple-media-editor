@@ -1,0 +1,25 @@
+# Feature: media-editor-core
+
+## Raw Request
+with spipe skill impl fully media editor and related simple lib updates. make production level. fable to plan.
+
+## Refined Goal
+A person or a script can create a project, paint, animate, cut, mix, model, undo, save safely and export.
+
+## Acceptance Criteria
+- AC-1: stroke, cancel and undo on real pixels. PASS `editor_app_spec`
+- AC-2: masks, opacity and visibility reach the export. PASS `deliver_spec`
+- AC-3: save survives a crash at each stage. PASS `save_recover_spec`
+- AC-4: agent contract kit, 7 requests and 15 refusals. PASS `contract_kit_spec`
+- AC-5: each defect has a spec that was red first. PASS `session_isolation_spec`, `contract_kit_spec` (compiled)
+- AC-6: one real operation per later area; unbound workspaces say so. PASS except Library and Composite, reported as disabled
+- AC-7: knowledge update: README, protocol page, plan, gate ledger. PASS
+
+## Phase
+verify-done; ship pending
+
+## Log
+- found by looking at the captured window: a planned layer was added twice in compiled code. `list.push(x)` as an expression changes the list there. Fixed here and in the SDK.
+- found by a real export: `Result ?? default` returns a pointer in compiled code. Worked around; filed in the SDK.
+- rule since then: run each spec interpreted and compiled.
+- blocked: no display, no spl_winit library.

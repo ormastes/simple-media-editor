@@ -16,19 +16,41 @@ Scaffolded with `simple spm create simple-media-editor --profile gui-heavy` agai
 spm install simple-media-editor --source
 ```
 
-## Workspaces
+## What works today
 
-1. **Library** — asset bins, dependencies, proxy status, relinking
-2. **Canvas** — Paint, Draw, and Develop on one editable layer tree
-3. **3D** — scene outliner, mesh, UV, rig, and PBR surface authoring
-4. **Animate** — dope sheet, value curves, holds, and camera cuts
-5. **Composite** — typed node graph and nested compositions
-6. **Edit** — source/program monitors and exact-frame timeline
-7. **Audio** — waveform repair, multitrack mixer, automation, and MIDI
-8. **Color** — comparison wipe, scopes, wheels, and color pipeline
-9. **Deliver** — preflight checks, render queue, and verified exports
+| Workspace | Works | Not yet |
+|---|---|---|
+| **Canvas** | layers, opacity, visibility, masks, round brush and eraser, image import, PNG export | text, vector tools, 16-bit color, RAW |
+| **Animate** | linear keys for layer opacity and `yaw_deg` | holds, cameras, parenting |
+| **Edit** | insert, split, trim, move, ripple delete, exact rational frame rates | roll, transitions, linked audio |
+| **Audio** | WAV tracks, gain, stereo mix | playback, recording, effects, automation |
+| **Color** | exposure of a canvas layer | scopes, grading |
+| **3D** | OBJ mesh add, move vertex, add and delete face, OBJ export | viewport, materials, UV editing |
+| **Deliver** | Y4M video and WAV audio | compressed formats, render queue |
+| **Library**, **Composite** | nothing yet | everything |
 
-Agent review spans all nine workspaces via typed `media.plan` / `media.preview` / `media.apply` / `media.history` transactions.
+`media.describe` reports the same list to scripts. Gate status is in
+[`doc/09_report/acceptance_gates_2026-12-23.md`](doc/09_report/acceptance_gates_2026-12-23.md).
+
+## Use
+
+```sh
+simple run src/main.spl -- create --project film --name film --width 1920 --height 1080 --frames 240
+simple run src/main.spl -- import-image --project film --layer L-photo --input photo.jpg
+simple run src/main.spl -- run --project film --input edits.jsonl     # or --input - for a pipe
+simple run src/main.spl -- export-png --project film --output frame.png
+simple run src/main.spl -- export-video --project film --output film.y4m
+simple run src/main.spl -- export-audio --project film --output film.wav
+simple run src/main.spl -- gui --project film                         # needs a display and spl_winit
+simple run src/main.spl -- gui --project film --capture window.png    # the window as a picture
+```
+
+Clip and audio sources are paths inside the project folder. Exports never replace a file.
+
+Window keys: `b` brush, `e` eraser, `h` pan, `[` `]` size, `0` fit, wheel zoom, arrows step a
+frame, Ctrl+Z undo, Ctrl+Shift+Z redo, Ctrl+S save, Esc cancels a stroke. Closing saves.
+
+The request format is in [`doc/04_architecture/media_protocol_v1.md`](doc/04_architecture/media_protocol_v1.md).
 
 ## Documentation & Fixtures
 
@@ -41,17 +63,18 @@ Agent review spans all nine workspaces via typed `media.plan` / `media.preview` 
 
 ## Running Locally
 
-```sh
-# Entrypoint (pure module, no stdlib link required)
-SIMPLE_LIB=<path-to-simple>/src simple run src/main.spl
+The app needs the `ormastes/simple` libraries under its own `src/`, and a compiler with
+`simple test` for the specs:
 
-# Unit specs (std.spec resolves src/lib and src/compiler/00.common under cwd)
+```sh
 mkdir -p src/compiler
 ln -s <path-to-simple>/src/lib src/lib
 ln -s <path-to-simple>/src/compiler/00.common src/compiler/00.common
-SIMPLE_MCDC_MODE=off simple run test/01_unit/media/contract_spec.spl
-rm -f src/lib src/compiler/00.common && rmdir src/compiler
+simple test test/                                                       # interpreter
+SIMPLE_JIT_SPEC_ENTRY=1 simple run test/02_integration/media/cli_spec.spl   # the same spec, compiled
 ```
+
+Run specs both ways: compiled code has behaved differently from the interpreter twice so far.
 
 To run the Python agent contract oracle (requires Python 3.10+ and `jsonschema >= 4.18`):
 

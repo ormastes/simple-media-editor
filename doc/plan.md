@@ -1,11 +1,24 @@
 # simple-media-editor plan
 
+The full plan and gates are in
+`doc/03_plan/simple_media_editor_research_and_implementation_plan.md`. This page is the status.
+
 ## Goal
-Describe what simple-media-editor should do and for whom.
+One project for painting, animation, editing, sound and 3D, where a person and a script make the
+same undoable edits.
 
 ## Milestones
-- [ ] M1: `simple run src/main.spl` works and `simple test test/` passes
-- [ ] M2: first real feature, with a spec
+- [x] M0: contract, fixtures, audit
+- [ ] M1: real image loop. Built and tested from source; an installed build and a real window are not proven
+- [ ] M2 to M5: one real operation exists in Edit, Audio, Animate, 3D and Deliver; the rest is open
 
-## Open questions
-- (none yet)
+## Next
+1. Open the window on a machine with a display and `spl_winit`, and paint with a real pointer.
+2. Get an installed native build through `simple native-build`.
+3. `simple-ide --profile media` as host.
+4. Text and vector tools on the canvas (A05), then linked audio and roll (A10).
+
+## Decisions
+- Clip sources must match the canvas size and frame rate. Refusing is better than silent scaling.
+- The mix is float WAV and is not limited, so nothing is lost above full scale.
+- The editor draws its own panels: Engine2D adds about 50 seconds to start-up from source.
