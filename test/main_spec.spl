@@ -1,0 +1,25 @@
+use std.spec.{describe, it, expect}
+use src.media.contract.{
+    media_workspace_presets,
+    beacon_frame_to_sample,
+    beacon_linear_yaw_deg,
+    media_split_range_valid
+}
+
+describe "simple-media-editor":
+    it "exposes all nine canonical workspace presets":
+        val presets = media_workspace_presets()
+        expect(presets.len()).to_equal(9)
+        expect(presets).to_contain("Library")
+        expect(presets).to_contain("Canvas")
+        expect(presets).to_contain("Deliver")
+
+    it "computes Beacon exact rational sample boundaries":
+        expect(beacon_frame_to_sample(144, 24, 1, 48000)).to_equal(288000)
+        expect(beacon_frame_to_sample(288, 24, 1, 48000)).to_equal(576000)
+
+    it "samples clamped Beacon linear yaw and validates half-open splits":
+        expect(beacon_linear_yaw_deg(72, 144, 0, 180)).to_equal(90)
+        expect(beacon_linear_yaw_deg(287, 144, 0, 180)).to_equal(180)
+        expect(media_split_range_valid(0, 144, 288)).to_equal(true)
+        expect(media_split_range_valid(0, 288, 288)).to_equal(false)

@@ -1,0 +1,7 @@
+{"v":1,"op":"media.query","project":"beacon","request":"q1","at":41,"frame":72}
+{"v":1,"op":"media.plan","project":"beacon","request":"q2","base":41,"edits":[{"op":"layer.opacity","id":"L-title","value":0.75},{"op":"animation.key","id":"N-beacon","property":"yaw_deg","frame":144,"value":180,"interpolation":"linear"},{"op":"clip.split","id":"V1-cam","frame":144,"right_id":"V1-cam-b"},{"op":"audio.gain","id":"A-music","db":-6}]}
+{"v":1,"op":"media.preview","project":"beacon","request":"q3","base":41,"plan":"p-q2","frames":[0,72,143,144,287]}
+{"v":1,"op":"media.apply","project":"beacon","request":"q4","base":41,"plan":"p-q2"}
+{"v":1,"op":"media.query","project":"beacon","request":"q5","at":42,"frame":72}
+{"v":1,"op":"media.history","project":"beacon","request":"q6","base":42,"action":"undo","commit":"c-q4"}
+{"v":1,"op":"media.query","project":"beacon","request":"q7","at":43,"frame":72}

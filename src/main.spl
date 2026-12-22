@@ -1,0 +1,6 @@
+use src.media.contract.{media_workspace_presets}
+
+fn main() -> i64:
+    val presets = media_workspace_presets()
+    print "[simple-media-editor] gui-heavy ready ({presets.len()} workspaces)"
+    0

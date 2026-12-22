@@ -1,0 +1,37 @@
+# Simple Media Editor — core workspace and Beacon reference timing contract helpers.
+
+pub fn media_workspace_presets() -> [text]:
+    """Return the nine canonical Simple Media Editor workspace preset names."""
+    [
+        "Library",
+        "Canvas",
+        "3D",
+        "Animate",
+        "Composite",
+        "Edit",
+        "Audio",
+        "Color",
+        "Deliver"
+    ]
+
+pub fn beacon_frame_to_sample(frame: i64, fps_num: i64, fps_den: i64, sample_rate: i64) -> i64:
+    """Convert a nonnegative frame index to an exact rational sample boundary.
+
+    Uses floor(frame * fps_den * sample_rate / fps_num) to avoid cumulative
+    floating-point rounding drift across fractional rates such as 30000/1001.
+    """
+    if frame <= 0 or fps_num <= 0 or fps_den <= 0 or sample_rate <= 0:
+        return 0
+    (frame * fps_den * sample_rate) / fps_num
+
+pub fn beacon_linear_yaw_deg(frame: i64, end_frame: i64, start_deg: i64, end_deg: i64) -> i64:
+    """Sample a clamped linear yaw channel held past end_frame."""
+    if frame <= 0 or end_frame <= 0:
+        return start_deg
+    if frame >= end_frame:
+        return end_deg
+    start_deg + ((end_deg - start_deg) * frame) / end_frame
+
+pub fn media_split_range_valid(start_f: i64, split_f: i64, end_f: i64) -> bool:
+    """Validate a strict interior split inside a half-open range [start_f, end_f)."""
+    start_f < split_f and split_f < end_f

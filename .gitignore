@@ -1,0 +1,8 @@
+build/
+.simple/
+*.o
+*.smf
+*.tmp
+.DS_Store
+_simple_stdlib/
+.ci-probe/

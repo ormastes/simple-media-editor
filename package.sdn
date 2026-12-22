@@ -1,0 +1,26 @@
+package:
+    name: "simple-media-editor"
+    version: "0.1.0"
+    description: "Simple Media Editor — layered image, vector, 3D, animation, compositing, video, audio, and color workbench"
+    main: src/main.spl
+    license: Apache-2.0
+
+repository:
+    url: "https://github.com/ormastes/simple-media-editor"
+
+scripts:
+    build: "simple build"
+    test: "simple test"
+    start: "simple run src/main.spl"
+
+app_profile:
+    profile: "gui-heavy"
+    ui_tier: heavy
+    gc_mode: gc
+
+build_hints:
+    uses_args: true
+    uses_file_mmap: true
+    startup_extensions: true
+    strip: true
+    linker_policy: speed

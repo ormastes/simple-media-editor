@@ -1,0 +1,57 @@
+use std.spec.{describe, it, expect}
+use src.media.contract.{
+    media_workspace_presets,
+    beacon_frame_to_sample,
+    beacon_linear_yaw_deg,
+    media_split_range_valid
+}
+
+describe "media workspace presets":
+    it "lists the nine canonical presets in order":
+        val presets = media_workspace_presets()
+        expect(presets.len()).to_equal(9)
+        expect(presets[0]).to_equal("Library")
+        expect(presets[1]).to_equal("Canvas")
+        expect(presets[2]).to_equal("3D")
+        expect(presets[3]).to_equal("Animate")
+        expect(presets[4]).to_equal("Composite")
+        expect(presets[5]).to_equal("Edit")
+        expect(presets[6]).to_equal("Audio")
+        expect(presets[7]).to_equal("Color")
+        expect(presets[8]).to_equal("Deliver")
+
+describe "Beacon rational frame-to-sample conversion":
+    it "matches exact 24 fps at 48 kHz boundaries":
+        expect(beacon_frame_to_sample(0, 24, 1, 48000)).to_equal(0)
+        expect(beacon_frame_to_sample(72, 24, 1, 48000)).to_equal(144000)
+        expect(beacon_frame_to_sample(144, 24, 1, 48000)).to_equal(288000)
+        expect(beacon_frame_to_sample(288, 24, 1, 48000)).to_equal(576000)
+
+    it "floors fractional 30000/1001 NTSC frame boundaries":
+        expect(beacon_frame_to_sample(17982, 30000, 1001, 48000)).to_equal(28799971)
+
+    it "returns 0 for non-positive frame or rate inputs":
+        expect(beacon_frame_to_sample(-1, 24, 1, 48000)).to_equal(0)
+        expect(beacon_frame_to_sample(10, 0, 1, 48000)).to_equal(0)
+        expect(beacon_frame_to_sample(10, 24, 0, 48000)).to_equal(0)
+        expect(beacon_frame_to_sample(10, 24, 1, 0)).to_equal(0)
+
+describe "Beacon linear yaw interpolation":
+    it "clamps before start and holds after end_frame":
+        expect(beacon_linear_yaw_deg(-5, 144, 0, 180)).to_equal(0)
+        expect(beacon_linear_yaw_deg(0, 144, 0, 180)).to_equal(0)
+        expect(beacon_linear_yaw_deg(72, 144, 0, 180)).to_equal(90)
+        expect(beacon_linear_yaw_deg(144, 144, 0, 180)).to_equal(180)
+        expect(beacon_linear_yaw_deg(287, 144, 0, 180)).to_equal(180)
+
+    it "returns start_deg when end_frame is non-positive":
+        expect(beacon_linear_yaw_deg(10, 0, 15, 180)).to_equal(15)
+
+describe "half-open clip split validation":
+    it "accepts strict interior splits and rejects boundary or inverted splits":
+        expect(media_split_range_valid(0, 144, 288)).to_equal(true)
+        expect(media_split_range_valid(0, 1, 288)).to_equal(true)
+        expect(media_split_range_valid(0, 0, 288)).to_equal(false)
+        expect(media_split_range_valid(0, 288, 288)).to_equal(false)
+        expect(media_split_range_valid(144, 100, 288)).to_equal(false)
+        expect(media_split_range_valid(100, 100, 100)).to_equal(false)

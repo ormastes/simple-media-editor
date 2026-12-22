@@ -1,0 +1,39 @@
+{
+  "project": "beacon",
+  "revision": 41,
+  "fps_num": 24,
+  "fps_den": 1,
+  "sample_rate": 48000,
+  "duration_frames": 288,
+  "layers": {
+    "L-title": 1.0,
+    "L-locked": 1.0
+  },
+  "locked": [
+    "L-locked"
+  ],
+  "curves": {
+    "N-beacon": [
+      [
+        0,
+        0
+      ]
+    ]
+  },
+  "clips": {
+    "V1-cam": {
+      "program": [
+        0,
+        288
+      ],
+      "source": [
+        0,
+        288
+      ]
+    }
+  },
+  "gain_db": {
+    "A-music": 0,
+    "A-voice": 0
+  }
+}
