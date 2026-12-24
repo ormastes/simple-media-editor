@@ -229,10 +229,14 @@ jobs:
           run_no_crash "Native probe exec (/tmp/ci_native_probe_bin)" "$RUNNER_TEMP/probe_exec.log" timeout 30 /tmp/ci_native_probe_bin
           cat "$RUNNER_TEMP/probe_exec.log"
 
-          if "$SIMPLE_BIN" --help 2>&1 | grep -Eq '^[[:space:]]*(simple )?test[[:space:]]'; then
+          # --help lists `test` even when the runner tool is not installed.
+          test_probe=$("$SIMPLE_BIN" test .ci-probe/no_such_spec.spl 2>&1 || true)
+          if "$SIMPLE_BIN" --help 2>&1 | grep -Eq '^[[:space:]]*(simple )?test[[:space:]]' &&
+              ! printf '%s\n' "$test_probe" | grep -q 'CORE-E-OPTIONAL-TOOL'; then
             run_no_crash "Representative test (test/01_unit/media/contract_spec.spl)" "$RUNNER_TEMP/test.log" \
               env SIMPLE_LIB="$SIMPLE_LIB" "$SIMPLE_BIN" test test/01_unit/media/contract_spec.spl --mode=interpreter
           else
+            echo "::warning::Representative test was NOT run: this compiler has no test runner"
             echo "Bootstrap compiler does not expose 'simple test'; verifying test/01_unit/media/contract_spec.spl syntax/structure"
             grep -Eq 'describe[[:space:]]+|it[[:space:]]+|fn[[:space:]]+' test/01_unit/media/contract_spec.spl
             echo "Representative test (test/01_unit/media/contract_spec.spl): BOOTSTRAP_PRESENT_OK"
