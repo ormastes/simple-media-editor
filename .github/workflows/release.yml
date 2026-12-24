@@ -11,14 +11,9 @@ on:
         required: false
         default: ''
         type: string
-      publish:
-        description: 'Create and upload immutable GitHub Release (keep false for dry-run)'
-        required: false
-        default: false
-        type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.workflow }}-${{ github.ref }}
@@ -26,9 +21,15 @@ concurrency:
 
 jobs:
   package-and-release:
-    name: Build, Verify & Release (.spk)
+    name: Build & Verify (.spk)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      artifact_name: ${{ steps.pkg.outputs.artifact_name }}
+      spk_name: ${{ steps.pkg.outputs.spk_name }}
+      sha_name: ${{ steps.pkg.outputs.sha_name }}
+      tag: ${{ steps.pkg.outputs.tag }}
+      prerelease: ${{ steps.pkg.outputs.prerelease }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -39,7 +40,6 @@ jobs:
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
-          INPUT_PUBLISH: ${{ inputs.publish }}
         run: |
           set -eu
           if [ "${{ github.event_name }}" = "push" ]; then
@@ -47,7 +47,7 @@ jobs:
             should_publish="true"
           else
             raw_tag="${INPUT_TAG}"
-            should_publish="${INPUT_PUBLISH:-false}"
+            should_publish="false"
           fi
           echo "raw_tag=${raw_tag}" >> "$GITHUB_OUTPUT"
           echo "should_publish=${should_publish}" >> "$GITHUB_OUTPUT"
@@ -72,14 +72,31 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # Only a pushed v* tag publishes. A manual run can never reach this job, and
+  # only this job can write to the repository.
+  release:
+    name: Publish GitHub Release
+    needs: package-and-release
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.package-and-release.outputs.artifact_name }}
+          path: dist
+
       - name: Create immutable GitHub Release
-        if: github.event_name == 'push' || inputs.publish == true
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ steps.pkg.outputs.tag }}
-          SPK_NAME: ${{ steps.pkg.outputs.spk_name }}
-          SHA_NAME: ${{ steps.pkg.outputs.sha_name }}
-          PRERELEASE: ${{ steps.pkg.outputs.prerelease }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ needs.package-and-release.outputs.tag }}
+          SPK_NAME: ${{ needs.package-and-release.outputs.spk_name }}
+          SHA_NAME: ${{ needs.package-and-release.outputs.sha_name }}
+          PRERELEASE: ${{ needs.package-and-release.outputs.prerelease }}
         run: |
           set -eu
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
@@ -108,9 +125,6 @@ jobs:
           )
           if [ "$PRERELEASE" = "true" ]; then
             release_args+=(--prerelease)
-          fi
-          if [ "${{ github.event_name }}" != "push" ]; then
-            release_args+=(--target "${GITHUB_SHA}")
           fi
 
           gh release create "${release_args[@]}" \
