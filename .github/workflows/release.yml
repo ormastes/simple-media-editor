@@ -1,0 +1,133 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag (e.g. v1.0.0-rc.1); defaults to package.sdn version for dry-run'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package-and-release:
+    name: Build & Verify (.spk)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      artifact_name: ${{ steps.pkg.outputs.artifact_name }}
+      spk_name: ${{ steps.pkg.outputs.spk_name }}
+      sha_name: ${{ steps.pkg.outputs.sha_name }}
+      tag: ${{ steps.pkg.outputs.tag }}
+      prerelease: ${{ steps.pkg.outputs.prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Determine release mode and tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          if [ "${{ github.event_name }}" = "push" ]; then
+            raw_tag="${GITHUB_REF#refs/tags/}"
+            should_publish="true"
+          else
+            raw_tag="${INPUT_TAG}"
+            should_publish="false"
+          fi
+          echo "raw_tag=${raw_tag}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${should_publish}" >> "$GITHUB_OUTPUT"
+
+      - name: Build deterministic .spk, checksum, manifest, and verify clean-room extraction
+        id: pkg
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.raw_tag }}
+          RELEASE_PUBLISHED: ${{ steps.meta.outputs.should_publish }}
+        run: |
+          set -eu
+          sh scripts/package-release.sh
+
+      - name: Upload workflow release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.artifact_name }}
+          path: |
+            dist/${{ steps.pkg.outputs.spk_name }}
+            dist/${{ steps.pkg.outputs.sha_name }}
+            dist/release-manifest.sdn
+          if-no-files-found: error
+          retention-days: 30
+
+  # Only a pushed v* tag publishes. A manual run can never reach this job, and
+  # only this job can write to the repository.
+  release:
+    name: Publish GitHub Release
+    needs: package-and-release
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.package-and-release.outputs.artifact_name }}
+          path: dist
+
+      - name: Create immutable GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ needs.package-and-release.outputs.tag }}
+          SPK_NAME: ${{ needs.package-and-release.outputs.spk_name }}
+          SHA_NAME: ${{ needs.package-and-release.outputs.sha_name }}
+          PRERELEASE: ${{ needs.package-and-release.outputs.prerelease }}
+        run: |
+          set -eu
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "ERROR: release ${TAG_NAME} already exists (immutable release policy)" >&2
+            exit 1
+          fi
+
+          {
+            echo "## ${SPK_NAME}"
+            echo ""
+            echo "- Tag: \`${TAG_NAME}\`"
+            echo "- Target: \`noarch\`"
+            echo "- SHA-256: \`$(awk '{print $1}' "dist/${SHA_NAME}")\`"
+            echo "- Source commit: \`${GITHUB_SHA}\`"
+            echo ""
+            echo "Verify checksum:"
+            echo "\`\`\`sh"
+            echo "sha256sum -c ${SHA_NAME}"
+            echo "\`\`\`"
+          } > dist/RELEASE_NOTES.md
+
+          release_args=(
+            "$TAG_NAME"
+            --title "${SPK_NAME}"
+            --notes-file dist/RELEASE_NOTES.md
+          )
+          if [ "$PRERELEASE" = "true" ]; then
+            release_args+=(--prerelease)
+          fi
+
+          gh release create "${release_args[@]}" \
+            "dist/${SPK_NAME}" \
+            "dist/${SHA_NAME}" \
+            "dist/release-manifest.sdn"
