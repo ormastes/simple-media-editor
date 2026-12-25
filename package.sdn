@@ -1,6 +1,6 @@
 package:
     name: "simple-media-editor"
-    version: "0.1.0"
+    version: "0.1.1"
     description: "Simple Media Editor — layered image, vector, 3D, animation, compositing, video, audio, and color workbench"
     main: src/main.spl
     license: Apache-2.0
