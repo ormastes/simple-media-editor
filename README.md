@@ -62,7 +62,7 @@ simple run src/main.spl export demo/show.media demo/out
 - Every edit saves the next revision. A save that started from an older revision is refused, and a failed save leaves the file as it was. Earlier revisions are not kept.
 - A project refers to its files and does not copy them. Export stops when one has changed since it was imported.
 - Export never writes into a folder that exists. After a crash, `<project>.staged` or `<folder>.partial` can remain; the next save or export names it and asks you to delete it.
-- The whole export is built in memory before it is written, so it suits short projects.
+- The whole export is built in memory before it is written, so it is limited to 36000 frames and 57,600,000 samples (10 minutes of stereo at 48000 Hz).
 
 ## Running Locally
 

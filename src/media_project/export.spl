@@ -19,6 +19,10 @@ use media_project.model.{Project, PICTURE_TRACK, SOUND_TRACK, find_asset}
 use media_project.source.{asset_location, read_unchanged, read_picture, read_sound}
 
 val EMPTY_FRAME = 0xFF000000u32
+# The export is built in memory: about 25 minutes of pictures at 24 frames per
+# second and 10 minutes of stereo sound at 48000 Hz.
+val MAX_EXPORT_FRAMES = 36000
+val MAX_EXPORT_SAMPLES = 57600000
 val VIDEO_NAMES = [".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"]
 
 pub struct OutFile:
@@ -130,6 +134,8 @@ pub fn export_project(project_path: text, p: Project, folder: text) -> Result<te
     val frames = frame_count(p)
     if frames == 0: return Err("the project has no clips to export")
     val samples = first_sample(p, frames)?
+    if frames > MAX_EXPORT_FRAMES or samples * p.channels > MAX_EXPORT_SAMPLES:
+        return Err("the project is too long to export: {frames} frames and {samples} samples for each of {p.channels} channels. The limit is {MAX_EXPORT_FRAMES} frames and {MAX_EXPORT_SAMPLES} samples in all channels together")
     var files = [OutFile(name: "sound.wav", bytes: render_sound(project_path, p, samples)?)]
     for f in render_pictures(project_path, p, frames)?: files.push(f)
     files.push(OutFile(name: "timing.sdn", bytes: timing_text(p, frames, samples)?.bytes()))

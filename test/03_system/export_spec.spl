@@ -198,6 +198,12 @@ describe "refusals":
         expect(is_dir("{DIR}/out")).to_equal(false)
         expect(said("export {DIR}/show.media {DIR}/film.mp4")).to_contain("cannot write a video file")
 
+    it "refuses a project too long to build in memory, before reading a file":
+        build_project()
+        said("add {DIR}/show.media far red 999999999 1")
+        expect(said("export {DIR}/show.media {DIR}/out")).to_contain("too long to export")
+        expect(is_dir("{DIR}/out.partial")).to_equal(false)
+
     it "explains a wrong command":
         expect(said("paint")).to_contain("usage")
         expect(said("trim-in {DIR}/show.media speech soon")).to_contain("whole number")
