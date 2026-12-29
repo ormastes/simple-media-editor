@@ -1,0 +1,180 @@
+# A two-track media project: one picture track and one sound track.
+#
+# Clips, trims and overlap checks are the SDK's video timeline. This file adds
+# the output format, the imported files and a revision that every edit raises
+# by one. Positions are whole frames of the project's frame rate.
+
+use std.common.media.timeline.{Clip, Timeline, TimelineEdit, TimelineError, timeline_new, timeline_apply, timeline_encode, timeline_decode, edit_insert, edit_trim_in, edit_trim_out}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.parser.{parse_untrusted}
+use std.common.crypto.sha256.{sha256_text}
+
+val PROJECT_FORMAT = "simple.media_project"
+val PROJECT_VERSION = 1
+val PICTURE_TRACK = 0
+val SOUND_TRACK = 1
+# A picture does not end, so its clips may be trimmed out to any length up to
+# this many frames.
+val PICTURE_FRAMES = 1073741824
+# The largest side the SDK's PNG decoder accepts.
+val MAX_SIDE = 4096
+
+# kind is "picture" or "sound". path is absolute or relative to the folder of
+# the project file. frames is the length of a sound, and 0 for a picture.
+pub struct Asset:
+    id: text
+    kind: text
+    path: text
+    sha256: text
+    frames: i64
+
+pub struct Project:
+    revision: i64
+    width: i64
+    height: i64
+    sample_rate: i64
+    channels: i64
+    assets: [Asset]
+    timeline: Timeline
+
+fn timeline_of(r: Result<Timeline, TimelineError>) -> Result<Timeline, text>:
+    match r:
+        case Ok(t): Ok(t)
+        case Err(e): Err(e.message())
+
+fn edit_of(r: Result<TimelineEdit, TimelineError>) -> Result<TimelineEdit, text>:
+    match r:
+        case Ok(t): Ok(t)
+        case Err(e): Err(e.message())
+
+fn check_format(width: i64, height: i64, sample_rate: i64, channels: i64) -> Result<Nil, text>:
+    if width < 1 or height < 1 or width > MAX_SIDE or height > MAX_SIDE: return Err("picture size must be 1 to {MAX_SIDE} on each side")
+    if sample_rate < 1 or sample_rate > 384000: return Err("sample rate must be 1 to 384000")
+    if channels < 1 or channels > 8: return Err("channel count must be 1 to 8")
+    Ok(nil)
+
+pub fn new_project(fps_num: i64, fps_den: i64, width: i64, height: i64, sample_rate: i64, channels: i64) -> Result<Project, text>:
+    check_format(width, height, sample_rate, channels)?
+    val timeline = timeline_of(timeline_new(fps_num, fps_den, ["picture", "sound"]))?
+    Ok(Project(revision: 1, width: width, height: height, sample_rate: sample_rate, channels: channels, assets: [], timeline: timeline))
+
+fn next_revision(p: Project, assets: [Asset], timeline: Timeline) -> Project:
+    Project(revision: p.revision + 1, width: p.width, height: p.height, sample_rate: p.sample_rate, channels: p.channels, assets: assets, timeline: timeline)
+
+pub fn find_asset(p: Project, id: text) -> Asset?:
+    for a in p.assets:
+        if a.id == id: return Some(a)
+    None
+
+pub fn with_asset(p: Project, asset: Asset) -> Result<Project, text>:
+    if asset.id == "": return Err("an imported file needs a name")
+    if find_asset(p, asset.id).is_some(): return Err("a file named {asset.id} is already imported")
+    Ok(next_revision(p, p.assets + [asset], p.timeline))
+
+# Frames that hold `samples` samples per channel. The last one may be partly
+# filled; export completes it with silence.
+pub fn sound_frames(samples: i64, fps_num: i64, fps_den: i64, sample_rate: i64) -> i64:
+    val per = fps_den * sample_rate
+    (samples * fps_num + per - 1) / per
+
+# frames is the clip length; 0 takes a whole sound.
+pub fn add_clip(p: Project, id: text, asset_id: text, start: i64, frames: i64) -> Result<Project, text>:
+    val found = find_asset(p, asset_id)
+    if found.is_none(): return Err("no imported file is named {asset_id}")
+    val asset = found.unwrap()
+    var track = SOUND_TRACK
+    var available = asset.frames
+    if asset.kind == "picture":
+        track = PICTURE_TRACK
+        available = PICTURE_FRAMES
+        if frames == 0: return Err("a picture clip needs a length in frames")
+    val length = if frames == 0: available else: frames
+    val clip = Clip(id: id, source: asset_id, start: start, source_in: 0, source_out: length, source_duration: available)
+    Ok(next_revision(p, p.assets, timeline_of(timeline_apply(p.timeline, edit_insert(track, clip)))?))
+
+# The clip starts at source frame `frame`; its end stays where it is.
+pub fn trim_in(p: Project, clip_id: text, frame: i64) -> Result<Project, text>:
+    val edit = edit_of(edit_trim_in(p.timeline, clip_id, frame))?
+    Ok(next_revision(p, p.assets, timeline_of(timeline_apply(p.timeline, edit))?))
+
+# The clip ends before source frame `frame`; its start stays where it is.
+pub fn trim_out(p: Project, clip_id: text, frame: i64) -> Result<Project, text>:
+    val edit = edit_of(edit_trim_out(p.timeline, clip_id, frame))?
+    Ok(next_revision(p, p.assets, timeline_of(timeline_apply(p.timeline, edit))?))
+
+# File content: one line of canonical SDN and a line with its SHA-256.
+pub fn encode_project(p: Project) -> Result<text, text>:
+    val timeline = match timeline_encode(p.timeline):
+        case Ok(t): t
+        case Err(e): return Err(e.message())
+    var assets: [SdnValue] = []
+    for a in p.assets:
+        assets.push(SdnValue.Array([SdnValue.String(a.id), SdnValue.String(a.kind), SdnValue.String(a.path), SdnValue.String(a.sha256), SdnValue.Int(a.frames)]))
+    val top: Dict<text, SdnValue> = {
+        "format": SdnValue.String(PROJECT_FORMAT),
+        "version": SdnValue.Int(PROJECT_VERSION),
+        "revision": SdnValue.Int(p.revision),
+        "width": SdnValue.Int(p.width),
+        "height": SdnValue.Int(p.height),
+        "sample_rate": SdnValue.Int(p.sample_rate),
+        "channels": SdnValue.Int(p.channels),
+        "assets": SdnValue.Array(assets),
+        "timeline": SdnValue.String(timeline)
+    }
+    val body = sdn_encode_canonical(SdnValue.Dict(top)) + "\n"
+    Ok(body + "sha256 {sha256_text(body)}\n")
+
+fn field(d: Dict<text, SdnValue>, key: text) -> Result<SdnValue, text>:
+    if not d.contains_key(key): return Err("damaged project: {key} is missing")
+    Ok(d[key])
+
+fn whole(v: SdnValue, what: text) -> Result<i64, text>:
+    match v:
+        case SdnValue.Int(n): Ok(n)
+        case _: Err("damaged project: {what} is not a whole number")
+
+fn words(v: SdnValue, what: text) -> Result<text, text>:
+    match v:
+        case SdnValue.String(s): Ok(s)
+        case _: Err("damaged project: {what} is not text")
+
+fn items(v: SdnValue, what: text) -> Result<[SdnValue], text>:
+    match v:
+        case SdnValue.Array(list): Ok(list)
+        case _: Err("damaged project: {what} is not a list")
+
+fn check_clips(p: Project) -> Result<Nil, text>:
+    if p.timeline.tracks.len() != 2: return Err("damaged project: expected a picture and a sound track")
+    for i in 0..2:
+        val kind = if i == PICTURE_TRACK: "picture" else: "sound"
+        for c in p.timeline.tracks[i].clips:
+            val found = find_asset(p, c.source)
+            if found.is_none(): return Err("damaged project: clip {c.id} uses the unknown file {c.source}")
+            if found.unwrap().kind != kind: return Err("damaged project: clip {c.id} is on the wrong track")
+    Ok(nil)
+
+pub fn decode_project(content: text) -> Result<Project, text>:
+    val lines = content.split("\n")
+    if lines.len() != 3 or lines[2] != "": return Err("damaged project: incomplete or not a media project")
+    val body = lines[0] + "\n"
+    if lines[1] != "sha256 {sha256_text(body)}": return Err("damaged project: the checksum does not match the content")
+    val root = match parse_untrusted(body):
+        case Ok(v): v
+        case Err(e): return Err("damaged project: {e}")
+    val d = match root:
+        case SdnValue.Dict(fields): fields
+        case _: return Err("damaged project: not a mapping")
+    if words(field(d, "format")?, "format")? != PROJECT_FORMAT: return Err("not a media project")
+    val version = whole(field(d, "version")?, "version")?
+    if version != PROJECT_VERSION: return Err("project version {version} is not supported, this program reads version {PROJECT_VERSION}")
+    var assets: [Asset] = []
+    for row in items(field(d, "assets")?, "assets")?:
+        val c = items(row, "asset")?
+        if c.len() != 5: return Err("damaged project: an imported file has {c.len()} fields")
+        assets.push(Asset(id: words(c[0], "file name")?, kind: words(c[1], "kind")?, path: words(c[2], "path")?, sha256: words(c[3], "file checksum")?, frames: whole(c[4], "length")?))
+    val timeline = timeline_of(timeline_decode(words(field(d, "timeline")?, "timeline")?))?
+    val p = Project(revision: whole(field(d, "revision")?, "revision")?, width: whole(field(d, "width")?, "width")?, height: whole(field(d, "height")?, "height")?, sample_rate: whole(field(d, "sample_rate")?, "sample_rate")?, channels: whole(field(d, "channels")?, "channels")?, assets: assets, timeline: timeline)
+    check_format(p.width, p.height, p.sample_rate, p.channels)?
+    check_clips(p)?
+    Ok(p)

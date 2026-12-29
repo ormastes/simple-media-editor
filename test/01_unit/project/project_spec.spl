@@ -1,0 +1,109 @@
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write, file_exists, file_delete}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_create_all, dir_remove_all}
+use media_project.model.{Asset, Project, new_project, with_asset, add_clip, trim_in, trim_out, encode_project, decode_project, sound_frames}
+use media_project.store.{load_project, save_project}
+
+val DIR = "build/media_spec/project"
+
+fn problem(r: Result<Project, text>) -> text:
+    match r:
+        case Ok(p): "accepted revision {p.revision}"
+        case Err(e): e
+
+fn save_problem(r: Result<i64, text>) -> text:
+    match r:
+        case Ok(n): "saved revision {n}"
+        case Err(e): e
+
+fn sample_project() -> Project:
+    val empty = new_project(10, 1, 4, 2, 8000, 2).unwrap()
+    val a = with_asset(empty, Asset(id: "red", kind: "picture", path: "red file.png", sha256: "aa", frames: 0)).unwrap()
+    val b = with_asset(a, Asset(id: "voice", kind: "sound", path: "voice.wav", sha256: "bb", frames: 5)).unwrap()
+    val c = add_clip(b, "still", "red", 0, 4).unwrap()
+    add_clip(c, "speech", "voice", 2, 0).unwrap()
+
+fn fresh_folder():
+    dir_remove_all(DIR)
+    dir_create_all(DIR)
+
+describe "media project model":
+    it "puts pictures and sound on their own tracks and counts revisions":
+        val p = sample_project()
+        expect(p.revision).to_equal(5)
+        expect(p.timeline.tracks.len()).to_equal(2)
+        expect(p.timeline.tracks[0].clips[0].id).to_equal("still")
+        expect(p.timeline.tracks[1].clips[0].source_out).to_equal(5)
+
+    it "trims both ends without moving the material in between":
+        val a = trim_in(sample_project(), "speech", 1).unwrap()
+        val b = trim_out(a, "speech", 4).unwrap()
+        val c = b.timeline.tracks[1].clips[0]
+        expect(c.start).to_equal(3)
+        expect(c.source_in).to_equal(1)
+        expect(c.source_out).to_equal(4)
+        expect(b.revision).to_equal(7)
+
+    it "refuses edits that do not fit":
+        val p = sample_project()
+        expect(problem(trim_out(p, "speech", 6))).to_contain("invalid clip")
+        expect(problem(trim_in(p, "nobody", 1))).to_contain("unknown clip")
+        expect(problem(add_clip(p, "again", "red", 3, 2))).to_contain("overlap")
+        expect(problem(add_clip(p, "x", "green", 0, 2))).to_equal("no imported file is named green")
+        expect(problem(add_clip(p, "x", "red", 9, 0))).to_contain("needs a length")
+        expect(problem(with_asset(p, Asset(id: "red", kind: "picture", path: "b.png", sha256: "cc", frames: 0)))).to_contain("already")
+        expect(problem(new_project(0, 1, 4, 2, 8000, 2))).to_contain("rate")
+        expect(problem(new_project(10, 1, 0, 2, 8000, 2))).to_contain("size")
+
+    it "counts the frames a sound needs, the last one partly filled":
+        expect(sound_frames(4000, 10, 1, 8000)).to_equal(5)
+        expect(sound_frames(4001, 10, 1, 8000)).to_equal(6)
+        expect(sound_frames(1602, 30000, 1001, 48000)).to_equal(2)
+        expect(sound_frames(1601, 30000, 1001, 48000)).to_equal(1)
+
+describe "media project file":
+    it "reopens with the same state":
+        fresh_folder()
+        val p = sample_project()
+        expect(save_problem(save_project("{DIR}/a.media", p, 0))).to_equal("saved revision 5")
+        val again = load_project("{DIR}/a.media").unwrap()
+        expect(encode_project(again).unwrap()).to_equal(encode_project(p).unwrap())
+        expect(again.assets[0].path).to_equal("red file.png")
+        expect(again.timeline.tracks[1].clips[0].start).to_equal(2)
+        expect(file_exists("{DIR}/a.media.staged")).to_equal(false)
+
+    it "refuses a damaged, shortened or foreign file":
+        val good = encode_project(sample_project()).unwrap()
+        expect(problem(decode_project(good))).to_equal("accepted revision 5")
+        expect(problem(decode_project(good.replace("voice.wav", "noise.wav")))).to_contain("damaged project")
+        expect(problem(decode_project(good.slice(0, good.len() - 9)))).to_contain("damaged project")
+        expect(problem(decode_project(""))).to_contain("damaged project")
+        expect(problem(load_project("{DIR}/absent.media"))).to_contain("no such file")
+
+    it "does not replace a damaged file with a new revision":
+        fresh_folder()
+        file_write("{DIR}/bad.media", "not a project\n")
+        expect(save_problem(save_project("{DIR}/bad.media", sample_project(), 4))).to_contain("damaged project")
+        expect(file_read_text("{DIR}/bad.media")).to_equal("not a project\n")
+
+    it "refuses a save that started from an older revision":
+        fresh_folder()
+        val p = sample_project()
+        save_project("{DIR}/a.media", p, 0).unwrap()
+        val first = trim_out(p, "speech", 4).unwrap()
+        val second = trim_out(p, "speech", 3).unwrap()
+        expect(save_problem(save_project("{DIR}/a.media", first, 5))).to_equal("saved revision 6")
+        expect(save_problem(save_project("{DIR}/a.media", second, 5))).to_contain("is at revision 6")
+        expect(load_project("{DIR}/a.media").unwrap().timeline.tracks[1].clips[0].source_out).to_equal(4)
+        expect(save_problem(save_project("{DIR}/a.media", p, 0))).to_contain("already exists")
+
+    it "keeps the saved file when a write fails":
+        fresh_folder()
+        val p = sample_project()
+        save_project("{DIR}/a.media", p, 0).unwrap()
+        val before = file_read_text("{DIR}/a.media")
+        dir_create("{DIR}/a.media.staged", false)
+        val next = trim_out(p, "speech", 4).unwrap()
+        expect(save_problem(save_project("{DIR}/a.media", next, 5))).to_contain("cannot write")
+        expect(file_read_text("{DIR}/a.media")).to_equal(before)
+        expect(save_problem(save_project("{DIR}/no/such/a.media", p, 0))).to_contain("no such folder")

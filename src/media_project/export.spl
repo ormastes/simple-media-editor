@@ -1,0 +1,137 @@
+# Export to a new folder: sound.wav, one PNG for each frame, and timing.sdn.
+#
+# This is not a video file. The SDK has no writer for a container that holds
+# picture and sound, so timing.sdn states how the parts fit together.
+#
+# The folder is written as "<folder>.partial" and renamed when complete. A
+# folder that already exists is never written to.
+
+use std.common.image.png_encode.{encode_argb_to_png}
+use std.common.audio.wav_encode.{encode_wav_pcm16}
+use std.common.media.timeline.{Clip, clip_end}
+use std.common.media.timecode.{frame_to_audio_sample}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete, file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove, is_dir}
+use std.nogc_sync_mut.io_runtime.{rename_path}
+use media_project.model.{Project, PICTURE_TRACK, SOUND_TRACK, find_asset}
+use media_project.source.{asset_location, read_unchanged, read_picture, read_sound}
+
+val EMPTY_FRAME = 0xFF000000u32
+val VIDEO_NAMES = [".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"]
+
+pub struct OutFile:
+    name: text
+    bytes: [u8]
+
+pub fn first_sample(p: Project, frame: i64) -> Result<i64, text>:
+    match frame_to_audio_sample(frame, p.timeline.fps_num, p.timeline.fps_den, p.sample_rate):
+        case Ok(n): Ok(n)
+        case Err(_): Err("frame {frame} has no sample position")
+
+pub fn frame_count(p: Project) -> i64:
+    var last = 0
+    for t in p.timeline.tracks:
+        for c in t.clips:
+            if clip_end(c) > last: last = clip_end(c)
+    last
+
+fn silence(out: [f32], count: i64) -> [f32]:
+    var longer = out
+    for _i in 0..count: longer.push(0.0)
+    longer
+
+# At fractional frame rates a clip can cover one sample more on the timeline
+# than between its source frames; it then takes the next source sample.
+fn render_sound(project_path: text, p: Project, total: i64) -> Result<[u8], text>:
+    var out: [f32] = []
+    for c in p.timeline.tracks[SOUND_TRACK].clips:
+        val asset = find_asset(p, c.source).unwrap()
+        val bytes = read_unchanged(project_path, asset)?
+        val sound = read_sound(asset_location(project_path, asset.path), bytes, p.sample_rate, p.channels)?
+        val start = first_sample(p, c.start)? * p.channels
+        val stop = first_sample(p, clip_end(c))? * p.channels
+        val from = first_sample(p, c.source_in)? * p.channels
+        out = silence(out, start - out.len())
+        for i in 0..(stop - start):
+            if from + i < sound.samples.len(): out.push(sound.samples[from + i])
+            else: out.push(0.0)
+    out = silence(out, total * p.channels - out.len())
+    Ok(encode_wav_pcm16(out, p.channels.to_i32(), p.sample_rate.to_i32()))
+
+fn frame_name(frame: i64) -> text:
+    var digits = "{frame}"
+    while digits.len() < 6: digits = "0" + digits
+    "frame_{digits}.png"
+
+fn empty_picture(p: Project) -> [u8]:
+    var pixels: [u32] = []
+    for _i in 0..(p.width * p.height): pixels.push(EMPTY_FRAME)
+    encode_argb_to_png(pixels, p.width.to_i32(), p.height.to_i32())
+
+fn render_pictures(project_path: text, p: Project, frames: i64) -> Result<[OutFile], text>:
+    val empty = empty_picture(p)
+    var out: [OutFile] = []
+    for c in p.timeline.tracks[PICTURE_TRACK].clips:
+        val asset = find_asset(p, c.source).unwrap()
+        val bytes = read_unchanged(project_path, asset)?
+        val image = read_picture(asset_location(project_path, asset.path), bytes, p.width, p.height)?
+        val png = encode_argb_to_png(image.pixels, image.width, image.height)
+        while out.len() < c.start: out.push(OutFile(name: frame_name(out.len()), bytes: empty))
+        while out.len() < clip_end(c): out.push(OutFile(name: frame_name(out.len()), bytes: png))
+    while out.len() < frames: out.push(OutFile(name: frame_name(out.len()), bytes: empty))
+    Ok(out)
+
+fn timing_text(p: Project, frames: i64, samples: i64) -> Result<text, text>:
+    var rows: [SdnValue] = []
+    for i in 0..frames:
+        rows.push(SdnValue.Array([SdnValue.Int(i), SdnValue.String(frame_name(i)), SdnValue.Int(first_sample(p, i)?)]))
+    val top: Dict<text, SdnValue> = {
+        "format": SdnValue.String("simple.media_export"),
+        "version": SdnValue.Int(1),
+        "project_revision": SdnValue.Int(p.revision),
+        "fps_num": SdnValue.Int(p.timeline.fps_num),
+        "fps_den": SdnValue.Int(p.timeline.fps_den),
+        "frame_count": SdnValue.Int(frames),
+        "width": SdnValue.Int(p.width),
+        "height": SdnValue.Int(p.height),
+        "sound": SdnValue.String("sound.wav"),
+        "sample_rate": SdnValue.Int(p.sample_rate),
+        "channels": SdnValue.Int(p.channels),
+        "sample_count": SdnValue.Int(samples),
+        "frames_index_file_first_sample": SdnValue.Array(rows)
+    }
+    Ok(sdn_encode_canonical(SdnValue.Dict(top)) + "\n")
+
+fn undo_folder(folder: text, files: [OutFile], count: i64):
+    for i in 0..count:
+        val path = "{folder}/{files[i].name}"
+        if file_exists(path): file_delete(path)
+    dir_remove(folder, false)
+
+pub fn write_folder(folder: text, files: [OutFile]) -> Result<Nil, text>:
+    if file_exists(folder) or is_dir(folder): return Err("{folder} already exists. Export only writes a new folder")
+    val partial = "{folder}.partial"
+    if file_exists(partial) or is_dir(partial): return Err("{partial} already exists. Another export is running, or one was stopped; then delete it")
+    if not dir_create(partial, false): return Err("cannot create the folder {partial}")
+    for i in 0..files.len():
+        if not file_write_bytes("{partial}/{files[i].name}", files[i].bytes):
+            undo_folder(partial, files, i + 1)
+            return Err("cannot write {files[i].name} in {partial}")
+    if not rename_path(partial, folder):
+        undo_folder(partial, files, files.len())
+        return Err("cannot rename {partial} to {folder}")
+    Ok(nil)
+
+pub fn export_project(project_path: text, p: Project, folder: text) -> Result<text, text>:
+    for ending in VIDEO_NAMES:
+        if folder.lower().ends_with(ending): return Err("cannot write a video file. Export writes a folder with a WAV file, PNG frames and their timing")
+    val frames = frame_count(p)
+    if frames == 0: return Err("the project has no clips to export")
+    val samples = first_sample(p, frames)?
+    var files = [OutFile(name: "sound.wav", bytes: render_sound(project_path, p, samples)?)]
+    for f in render_pictures(project_path, p, frames)?: files.push(f)
+    files.push(OutFile(name: "timing.sdn", bytes: timing_text(p, frames, samples)?.bytes()))
+    write_folder(folder, files)?
+    Ok("{folder}: {frames} PNG frames, sound.wav with {samples} samples per channel, timing.sdn (not a video file)")

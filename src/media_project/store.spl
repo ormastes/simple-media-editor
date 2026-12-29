@@ -1,0 +1,55 @@
+# Project files on disk.
+#
+# A save creates "<path>.staged", which must not exist yet, reads it back, and
+# renames it over the project. Any failure before the rename leaves the saved
+# project as it was. Because the staged file is created exclusively, two saves
+# cannot run at once, so the revision check below cannot be overtaken.
+
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_fsync, file_exists, file_delete, file_read_text, file_rename}
+use std.nogc_sync_mut.io.dir_ops.{is_dir}
+use media_project.model.{Project, encode_project, decode_project}
+
+# Folder part of a path with its closing separator, or "".
+pub fn folder_of(path: text) -> text:
+    var folder = ""
+    var name = ""
+    for c in path.chars():
+        val ch = c.to_text()
+        name = name + ch
+        if ch == "/" or ch == "\\":
+            folder = folder + name
+            name = ""
+    folder
+
+pub fn load_project(path: text) -> Result<Project, text>:
+    if not file_exists(path): return Err("{path}: no such file")
+    match decode_project(file_read_text(path)):
+        case Ok(p): Ok(p)
+        case Err(e): Err("{path}: {e}")
+
+fn replace_project(path: text, staged: text, content: text, base: i64) -> Result<Nil, text>:
+    if file_read_text(staged) != content: return Err("{staged} does not read back as written")
+    if not file_fsync(staged): return Err("cannot flush {staged} to disk")
+    if file_exists(path):
+        if base == 0: return Err("{path} already exists")
+        val saved = load_project(path)?
+        if saved.revision != base: return Err("{path} is at revision {saved.revision}, this edit started from revision {base}")
+    elif base != 0:
+        return Err("{path}: no such file")
+    if not file_rename(staged, path): return Err("cannot replace {path}")
+    Ok(nil)
+
+# base is the revision the edit started from, 0 for a new project.
+pub fn save_project(path: text, project: Project, base: i64) -> Result<i64, text>:
+    val content = encode_project(project)?
+    val folder = folder_of(path)
+    if folder != "" and not is_dir(folder): return Err("{folder}: no such folder")
+    val staged = "{path}.staged"
+    if not file_create_exclusive(staged, content):
+        if file_exists(staged): return Err("cannot write {staged}: it already exists. Another save is running, or one was stopped; then delete it")
+        return Err("cannot write {staged}")
+    val done = replace_project(path, staged, content, base)
+    if done.is_err():
+        file_delete(staged)
+        return Err(done.unwrap_err())
+    Ok(project.revision)

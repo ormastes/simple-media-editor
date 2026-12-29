@@ -1,0 +1,204 @@
+use std.spec.{describe, it, expect}
+use std.common.image.png_encode.{encode_argb_to_png}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_write, file_write_bytes, file_exists, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_create_all, dir_remove_all, dir_list, is_dir}
+use media_project.app.{run_command}
+use media_project.export.{OutFile, write_folder}
+
+val DIR = "build/media_spec/export"
+val RED = 0xFFFF0000u32
+val BLUE = 0x800000FFu32
+val BLACK = 0xFF000000u32
+
+# Fixtures. The WAV bytes are laid out here, without the SDK encoder.
+fn le(n: i64, count: i64) -> [u8]:
+    var out: [u8] = []
+    for i in 0..count: out.push(((n >> (8 * i)) & 255).to_u8())
+    out
+
+fn wav_bytes(codec: i64, bits: i64, rate: i64, channels: i64, body: [u8]) -> [u8]:
+    val block = channels * bits / 8
+    var out: [u8] = "RIFF".bytes() + le(36 + body.len(), 4) + "WAVEfmt ".bytes()
+    out = out + le(16, 4) + le(codec, 2) + le(channels, 2) + le(rate, 4) + le(rate * block, 4) + le(block, 2) + le(bits, 2)
+    out + "data".bytes() + le(body.len(), 4) + body
+
+# Left counts up from 0, right counts down, so a sample names its position.
+fn counting_wav(rate: i64, count: i64) -> [u8]:
+    var body: [u8] = []
+    for i in 0..count:
+        val right = (65536 - i) & 65535
+        body.push((i & 255).to_u8())
+        body.push(((i >> 8) & 255).to_u8())
+        body.push((right & 255).to_u8())
+        body.push(((right >> 8) & 255).to_u8())
+    wav_bytes(1, 16, rate, 2, body)
+
+fn picture(color: u32, last: u32) -> [u8]:
+    val px: [u32] = [color, color, color, color, color, color, color, last]
+    encode_argb_to_png(px, 4, 2)
+
+# The independent reader. It shares no code with the exporter or the SDK
+# decoders and reads only what the exporter should write: 16-bit PCM and RGBA
+# rows in stored (uncompressed) deflate blocks.
+fn bytes_of(path: text) -> [u8]:
+    file_read_regular_no_follow_bounded_bytes("{DIR}/{path}", 10000000).unwrap()
+
+fn num(b: [u8], at: i64, count: i64) -> i64:
+    var n = 0
+    for i in 0..count: n = n + (b[at + i].to_i64() << (8 * i))
+    n
+
+fn big(b: [u8], at: i64) -> i64:
+    b[at].to_i64() * 16777216 + b[at + 1].to_i64() * 65536 + b[at + 2].to_i64() * 256 + b[at + 3].to_i64()
+
+fn sound_sample(b: [u8], index: i64, channel: i64) -> i64:
+    val n = num(b, 44 + index * 4 + channel * 2, 2)
+    if n > 32767: n - 65536 else: n
+
+fn png_kind(b: [u8]) -> text:
+    "{big(b, 16)}x{big(b, 20)} depth {b[24].to_i64()} type {b[25].to_i64()}"
+
+fn png_pixel(b: [u8], x: i64, y: i64) -> u32:
+    var at = 8
+    var raw: [u8] = []
+    while at + 8 <= b.len():
+        val size = big(b, at)
+        # IDAT
+        if b[at + 4] == 73u8 and b[at + 5] == 68u8:
+            var p = at + 8 + 2
+            var last = false
+            while not last:
+                last = (b[p] & 1u8) == 1u8
+                val n = num(b, p + 1, 2)
+                for i in 0..n: raw.push(b[p + 5 + i])
+                p = p + 5 + n
+        at = at + 12 + size
+    val row = 1 + big(b, 16) * 4
+    val o = y * row + 1 + x * 4
+    (raw[o + 3].to_i64() * 16777216 + raw[o].to_i64() * 65536 + raw[o + 1].to_i64() * 256 + raw[o + 2].to_i64()).to_u32()
+
+fn said(command: text) -> text:
+    match run_command(command.split(" ")):
+        case Ok(m): m
+        case Err(e): "REFUSED {e}"
+
+# Eight frames at 10 frames a second: red, one empty frame, blue; the sound
+# keeps source frames 1 to 4 and plays from frame 3 to 6.
+fn build_project():
+    dir_remove_all(DIR)
+    dir_create_all(DIR)
+    file_write_bytes("{DIR}/red.png", picture(RED, BLUE))
+    file_write_bytes("{DIR}/blue.png", picture(BLUE, RED))
+    file_write_bytes("{DIR}/voice.wav", counting_wav(8000, 4000))
+    val p = "{DIR}/show.media"
+    for line in ["new {p} 10 4x2 8000 2", "import {p} red red.png", "import {p} blue blue.png", "import {p} voice voice.wav", "add {p} one red 0 4", "add {p} two blue 5 3", "add {p} speech voice 2", "trim-in {p} speech 1", "trim-out {p} speech 4"]:
+        val answer = said(line)
+        if answer.starts_with("REFUSED"): print "FIXTURE {line}: {answer}"
+
+describe "export of a two-track project":
+    it "writes sound an independent reader finds correct at every cut":
+        build_project()
+        expect(said("export {DIR}/show.media {DIR}/out")).to_contain("not a video file")
+        val b = bytes_of("out/sound.wav")
+        expect(num(b, 20, 2)).to_equal(1)
+        expect(num(b, 22, 2)).to_equal(2)
+        expect(num(b, 24, 4)).to_equal(8000)
+        expect(num(b, 28, 4)).to_equal(32000)
+        expect(num(b, 34, 2)).to_equal(16)
+        # 8 frames at 10 per second are 0.8 s, 6400 samples per channel
+        expect(num(b, 40, 4)).to_equal(6400 * 4)
+        expect(b.len()).to_equal(44 + 6400 * 4)
+        expect(sound_sample(b, 2399, 0)).to_equal(0)
+        expect(sound_sample(b, 2400, 0)).to_equal(800)
+        expect(sound_sample(b, 2400, 1)).to_equal(-800)
+        expect(sound_sample(b, 4799, 0)).to_equal(3199)
+        expect(sound_sample(b, 4799, 1)).to_equal(-3199)
+        expect(sound_sample(b, 4800, 0)).to_equal(0)
+        expect(sound_sample(b, 6399, 0)).to_equal(0)
+
+    it "writes one correct picture for each frame":
+        build_project()
+        said("export {DIR}/show.media {DIR}/out")
+        val first = bytes_of("out/frame_000000.png")
+        expect(png_kind(first)).to_equal("4x2 depth 8 type 6")
+        expect(png_pixel(first, 0, 0)).to_equal(RED)
+        expect(png_pixel(first, 3, 1)).to_equal(BLUE)
+        expect(png_pixel(bytes_of("out/frame_000003.png"), 0, 0)).to_equal(RED)
+        expect(png_pixel(bytes_of("out/frame_000004.png"), 0, 0)).to_equal(BLACK)
+        expect(png_pixel(bytes_of("out/frame_000005.png"), 0, 0)).to_equal(BLUE)
+        expect(png_pixel(bytes_of("out/frame_000007.png"), 3, 1)).to_equal(RED)
+        expect(dir_list("{DIR}/out").len()).to_equal(10)
+
+    it "states the timing that joins pictures and sound":
+        build_project()
+        said("export {DIR}/show.media {DIR}/out")
+        val timing = file_read_text("{DIR}/out/timing.sdn")
+        expect(timing).to_contain("project_revision: 9")
+        expect(timing).to_contain("frame_count: 8")
+        expect(timing).to_contain("sample_count: 6400")
+        expect(timing).to_contain("[5, frame_000005.png, 4000]")
+
+    it "fills the part of the last frame a sound does not reach with silence":
+        build_project()
+        val p = "{DIR}/tail.media"
+        file_write_bytes("{DIR}/tail.wav", counting_wav(8000, 900))
+        said("new {p} 10 4x2 8000 2")
+        said("import {p} t tail.wav")
+        said("add {p} t t 0")
+        said("export {p} {DIR}/tail")
+        val b = bytes_of("tail/sound.wav")
+        expect(b.len()).to_equal(44 + 1600 * 4)
+        expect(sound_sample(b, 899, 0)).to_equal(899)
+        expect(sound_sample(b, 900, 0)).to_equal(0)
+
+describe "refusals":
+    it "names a file type or codec it cannot read and keeps the project":
+        build_project()
+        val p = "{DIR}/show.media"
+        val before = file_read_text(p)
+        file_write("{DIR}/song.wav", "OggS and more")
+        expect(said("import {p} song song.wav")).to_contain("Ogg is not supported")
+        file_write("{DIR}/film.mp4", "    ftypisom")
+        expect(said("import {p} film film.mp4")).to_contain("MP4 or MOV is not supported")
+        file_write_bytes("{DIR}/adpcm.wav", wav_bytes(2, 4, 8000, 2, [1u8, 2u8, 3u8, 4u8]))
+        expect(said("import {p} adpcm adpcm.wav")).to_contain("audio_format=2")
+        file_write_bytes("{DIR}/slow.wav", counting_wav(4000, 10))
+        expect(said("import {p} slow slow.wav")).to_contain("4000 Hz")
+        file_write_bytes("{DIR}/small.png", encode_argb_to_png([RED], 1, 1))
+        expect(said("import {p} small small.png")).to_contain("1x1")
+        expect(said("import {p} gone gone.png")).to_contain("no such file")
+        expect(file_read_text(p)).to_equal(before)
+
+    it "does not touch a folder or file that is already there":
+        build_project()
+        dir_create("{DIR}/mine", false)
+        file_write("{DIR}/mine/sound.wav", "my own")
+        expect(said("export {DIR}/show.media {DIR}/mine")).to_contain("already exists")
+        expect(file_read_text("{DIR}/mine/sound.wav")).to_equal("my own")
+        expect(said("export {DIR}/show.media {DIR}/red.png")).to_contain("already exists")
+        dir_create("{DIR}/next.partial", false)
+        file_write("{DIR}/next.partial/note", "my own")
+        expect(said("export {DIR}/show.media {DIR}/next")).to_contain("next.partial")
+        expect(file_read_text("{DIR}/next.partial/note")).to_equal("my own")
+        expect(is_dir("{DIR}/next")).to_equal(false)
+
+    it "leaves nothing behind when a write fails half way":
+        build_project()
+        val files = [OutFile(name: "a.bin", bytes: [1u8]), OutFile(name: "absent/b.bin", bytes: [2u8])]
+        val done = write_folder("{DIR}/half", files)
+        expect(done.is_err()).to_equal(true)
+        expect(done.unwrap_err()).to_contain("absent/b.bin")
+        expect(is_dir("{DIR}/half")).to_equal(false)
+        expect(is_dir("{DIR}/half.partial")).to_equal(false)
+
+    it "refuses a source that changed or went missing, and a video file name":
+        build_project()
+        file_write_bytes("{DIR}/red.png", picture(BLUE, BLUE))
+        expect(said("export {DIR}/show.media {DIR}/out")).to_contain("red.png changed since it was imported")
+        expect(is_dir("{DIR}/out")).to_equal(false)
+        expect(said("export {DIR}/show.media {DIR}/film.mp4")).to_contain("cannot write a video file")
+
+    it "explains a wrong command":
+        expect(said("paint")).to_contain("usage")
+        expect(said("trim-in {DIR}/show.media speech soon")).to_contain("whole number")
+        expect(said("new {DIR}/other.media 10 wide 8000 2")).to_contain("WIDTHxHEIGHT")
