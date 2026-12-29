@@ -19,6 +19,9 @@ val SOUND_TRACK = 1
 val PICTURE_FRAMES = 1073741824
 # The largest side the SDK's PNG decoder accepts.
 val MAX_SIDE = 4096
+# Keeps frame * denominator * sample rate inside 64 bits.
+val MAX_RATE_NUM = 1000000
+val MAX_RATE_DEN = 1001
 
 # kind is "picture" or "sound". path is absolute or relative to the folder of
 # the project file. frames is the length of a sound, and 0 for a picture.
@@ -48,14 +51,15 @@ fn edit_of(r: Result<TimelineEdit, TimelineError>) -> Result<TimelineEdit, text>
         case Ok(t): Ok(t)
         case Err(e): Err(e.message())
 
-fn check_format(width: i64, height: i64, sample_rate: i64, channels: i64) -> Result<Nil, text>:
+fn check_format(fps_num: i64, fps_den: i64, width: i64, height: i64, sample_rate: i64, channels: i64) -> Result<Nil, text>:
+    if fps_num < 1 or fps_num > MAX_RATE_NUM or fps_den < 1 or fps_den > MAX_RATE_DEN: return Err("frame rate must be 1 to {MAX_RATE_NUM}, over 1 to {MAX_RATE_DEN}")
     if width < 1 or height < 1 or width > MAX_SIDE or height > MAX_SIDE: return Err("picture size must be 1 to {MAX_SIDE} on each side")
     if sample_rate < 1 or sample_rate > 384000: return Err("sample rate must be 1 to 384000")
     if channels < 1 or channels > 8: return Err("channel count must be 1 to 8")
     Ok(nil)
 
 pub fn new_project(fps_num: i64, fps_den: i64, width: i64, height: i64, sample_rate: i64, channels: i64) -> Result<Project, text>:
-    check_format(width, height, sample_rate, channels)?
+    check_format(fps_num, fps_den, width, height, sample_rate, channels)?
     val timeline = timeline_of(timeline_new(fps_num, fps_den, ["picture", "sound"]))?
     Ok(Project(revision: 1, width: width, height: height, sample_rate: sample_rate, channels: channels, assets: [], timeline: timeline))
 
@@ -175,6 +179,6 @@ pub fn decode_project(content: text) -> Result<Project, text>:
         assets.push(Asset(id: words(c[0], "file name")?, kind: words(c[1], "kind")?, path: words(c[2], "path")?, sha256: words(c[3], "file checksum")?, frames: whole(c[4], "length")?))
     val timeline = timeline_of(timeline_decode(words(field(d, "timeline")?, "timeline")?))?
     val p = Project(revision: whole(field(d, "revision")?, "revision")?, width: whole(field(d, "width")?, "width")?, height: whole(field(d, "height")?, "height")?, sample_rate: whole(field(d, "sample_rate")?, "sample_rate")?, channels: whole(field(d, "channels")?, "channels")?, assets: assets, timeline: timeline)
-    check_format(p.width, p.height, p.sample_rate, p.channels)?
+    check_format(p.timeline.fps_num, p.timeline.fps_den, p.width, p.height, p.sample_rate, p.channels)?
     check_clips(p)?
     Ok(p)

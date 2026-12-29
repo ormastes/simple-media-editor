@@ -53,6 +53,7 @@ describe "media project model":
         expect(problem(add_clip(p, "x", "red", 9, 0))).to_contain("needs a length")
         expect(problem(with_asset(p, Asset(id: "red", kind: "picture", path: "b.png", sha256: "cc", frames: 0)))).to_contain("already")
         expect(problem(new_project(0, 1, 4, 2, 8000, 2))).to_contain("rate")
+        expect(problem(new_project(1, 999999999999999, 4, 2, 8000, 2))).to_contain("frame rate")
         expect(problem(new_project(10, 1, 0, 2, 8000, 2))).to_contain("size")
 
     it "counts the frames a sound needs, the last one partly filled":

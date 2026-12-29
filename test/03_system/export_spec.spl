@@ -85,13 +85,16 @@ fn said(command: text) -> text:
 # Eight frames at 10 frames a second: red, one empty frame, blue; the sound
 # keeps source frames 1 to 4 and plays from frame 3 to 6.
 fn build_project():
+    build_at("10")
+
+fn build_at(rate: text):
     dir_remove_all(DIR)
     dir_create_all(DIR)
     file_write_bytes("{DIR}/red.png", picture(RED, BLUE))
     file_write_bytes("{DIR}/blue.png", picture(BLUE, RED))
     file_write_bytes("{DIR}/voice.wav", counting_wav(8000, 4000))
     val p = "{DIR}/show.media"
-    for line in ["new {p} 10 4x2 8000 2", "import {p} red red.png", "import {p} blue blue.png", "import {p} voice voice.wav", "add {p} one red 0 4", "add {p} two blue 5 3", "add {p} speech voice 2", "trim-in {p} speech 1", "trim-out {p} speech 4"]:
+    for line in ["new {p} {rate} 4x2 8000 2", "import {p} red red.png", "import {p} blue blue.png", "import {p} voice voice.wav", "add {p} one red 0 4", "add {p} two blue 5 3", "add {p} speech voice 2", "trim-in {p} speech 1", "trim-out {p} speech 4"]:
         val answer = said(line)
         if answer.starts_with("REFUSED"): print "FIXTURE {line}: {answer}"
 
@@ -115,6 +118,17 @@ describe "export of a two-track project":
         expect(sound_sample(b, 4799, 1)).to_equal(-3199)
         expect(sound_sample(b, 4800, 0)).to_equal(0)
         expect(sound_sample(b, 6399, 0)).to_equal(0)
+
+    it "cuts sound at the right sample when a frame is not a whole number of samples":
+        build_at("30000/1001")
+        expect(said("export {DIR}/show.media {DIR}/out")).to_contain("8 PNG frames")
+        val b = bytes_of("out/sound.wav")
+        # a frame is 266.93 samples: 3 -> 800, 6 -> 1601, 8 -> 2135, source 1 -> 266
+        expect(num(b, 40, 4)).to_equal(2135 * 4)
+        expect(sound_sample(b, 799, 0)).to_equal(0)
+        expect(sound_sample(b, 800, 0)).to_equal(266)
+        expect(sound_sample(b, 1600, 0)).to_equal(1066)
+        expect(sound_sample(b, 1601, 0)).to_equal(0)
 
     it "writes one correct picture for each frame":
         build_project()
@@ -197,6 +211,7 @@ describe "refusals":
         expect(said("export {DIR}/show.media {DIR}/out")).to_contain("red.png changed since it was imported")
         expect(is_dir("{DIR}/out")).to_equal(false)
         expect(said("export {DIR}/show.media {DIR}/film.mp4")).to_contain("cannot write a video file")
+        expect(said("export {DIR}/show.media {DIR}/out/")).to_contain("without a separator")
 
     it "refuses a project too long to build in memory, before reading a file":
         build_project()

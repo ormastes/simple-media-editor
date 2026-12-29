@@ -129,13 +129,15 @@ pub fn write_folder(folder: text, files: [OutFile]) -> Result<Nil, text>:
     Ok(nil)
 
 pub fn export_project(project_path: text, p: Project, folder: text) -> Result<text, text>:
+    if folder.ends_with("/") or folder.ends_with("\\"): return Err("{folder}: give the new folder without a separator at the end")
     for ending in VIDEO_NAMES:
         if folder.lower().ends_with(ending): return Err("cannot write a video file. Export writes a folder with a WAV file, PNG frames and their timing")
     val frames = frame_count(p)
     if frames == 0: return Err("the project has no clips to export")
+    if frames > MAX_EXPORT_FRAMES: return Err("the project is too long to export: {frames} frames, the limit is {MAX_EXPORT_FRAMES}")
     val samples = first_sample(p, frames)?
-    if frames > MAX_EXPORT_FRAMES or samples * p.channels > MAX_EXPORT_SAMPLES:
-        return Err("the project is too long to export: {frames} frames and {samples} samples for each of {p.channels} channels. The limit is {MAX_EXPORT_FRAMES} frames and {MAX_EXPORT_SAMPLES} samples in all channels together")
+    val all_samples = samples * p.channels
+    if all_samples > MAX_EXPORT_SAMPLES: return Err("the project is too long to export: {all_samples} samples in all channels together, the limit is {MAX_EXPORT_SAMPLES}")
     var files = [OutFile(name: "sound.wav", bytes: render_sound(project_path, p, samples)?)]
     for f in render_pictures(project_path, p, frames)?: files.push(f)
     files.push(OutFile(name: "timing.sdn", bytes: timing_text(p, frames, samples)?.bytes()))
