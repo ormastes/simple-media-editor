@@ -1,0 +1,117 @@
+#!/bin/sh
+# Turns every spec into a plain module and writes one program that runs them all.
+#
+# The released compiler builds this repository natively, but not std.spec: its
+# matchers and example blocks do not lower. Interpreted, several specs need more
+# than 16 GB. So each `it` becomes an `if`, and each matcher the comparison it
+# stands for. Any other form of assertion stops the conversion.
+#
+# usage: sh scripts/native_specs.shs <new directory under src> <spec>...
+set -eu
+out=$1; shift
+[ $# -gt 0 ] || { echo "ERROR: no specs given" >&2; exit 2; }
+[ ! -e "src/$out" ] || { echo "ERROR: src/$out exists" >&2; exit 2; }
+mkdir -p "src/$out"
+cat > "src/$out/harness.spl" <<'SPL'
+var examples = 0
+var checks = 0
+var failed = 0
+var checks_before = 0
+
+pub fn native_example(name: text) -> bool:
+    finish_example()
+    examples = examples + 1
+    checks_before = checks
+    print "  {name}"
+    true
+
+pub fn native_check(ok: bool, place: text):
+    checks = checks + 1
+    if not ok:
+        failed = failed + 1
+        print "FAILED {place}"
+
+# An example that checked nothing is a failure.
+fn finish_example():
+    if examples > 0 and checks == checks_before:
+        failed = failed + 1
+        print "FAILED: the example above checked nothing"
+
+pub fn native_verdict(expected: i64) -> i64:
+    finish_example()
+    print "NATIVE SPECS: expected={expected} examples={examples} checks={checks} failed={failed}"
+    if failed == 0 and examples == expected: 0 else: 1
+SPL
+calls=""; uses=""; total=0
+for spec in "$@"; do
+    name=$(echo "${spec%.spl}" | tr "/" "_")
+    [ ! -e "src/$out/$name.spl" ] || { echo "ERROR: two specs map to $name" >&2; exit 2; }
+    awk -v file="$spec" -v run="run_$name" '
+        # Index of the parenthesis that closes the one at `at`, 0 if none.
+        function closing(s, at,    i, c, depth, quoted) {
+            for (i = at; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (quoted) { if (c == "\\") i++; else if (c == "\"") quoted = 0 }
+                else if (c == "\"") quoted = 1
+                else if (c == "(" || c == "[" || c == "{") depth++
+                else if (c == ")" || c == "]" || c == "}") { depth--; if (depth == 0) return i }
+            }
+            return 0
+        }
+        function stop(why) { print "ERROR: " file ":" NR ": " why > "/dev/stderr"; bad = 1; exit 2 }
+        function convert(s, word,    at, a, b, value, rest, m, wanted, test) {
+            at = index(s, word "(")
+            if (at == 0) return s
+            a = closing(s, at + length(word))
+            value = substr(s, at + length(word) + 1, a - at - length(word) - 1)
+            rest = substr(s, a + 1)
+            if (word == "assert_true") test = value
+            else if (word == "assert_false") test = "not (" value ")"
+            else {
+                if (!match(rest, /^\.[a-z_]+\(/)) stop("expect without a matcher")
+                m = substr(rest, 2, RLENGTH - 2)
+                b = closing(rest, RLENGTH)
+                wanted = substr(rest, RLENGTH + 1, b - RLENGTH - 1)
+                rest = substr(rest, b + 1)
+                if (m == "to_equal") test = "(" value ") == (" wanted ")"
+                else if (m == "to_contain") test = "(" value ").contains(" wanted ")"
+                else if (m == "to_start_with") test = "(" value ").starts_with(" wanted ")"
+                else if (m == "to_end_with") test = "(" value ").ends_with(" wanted ")"
+                else if (m == "to_be_greater_than") test = "(" value ") > (" wanted ")"
+                else stop("unknown matcher " m)
+            }
+            if (rest !~ /^ *$/) stop("text after an assertion: " rest)
+            return substr(s, 1, at - 1) "native_check(" test ", \"" file ":" NR "\")"
+        }
+        { sub(/\r$/, "") }
+        /^use std\.spec(\.[{][a-z_, ]*[}])?$/ { print "use '"$out"'.harness.{native_example, native_check}"; next }
+        /^describe ".*":$/ { blocks++; print "fn describe_" blocks "():"; next }
+        /^    it ".*":$/ { line = $0; sub(/^    it /, "", line); sub(/:$/, "", line); print "    if native_example(" line "):"; next }
+        /^ *(describe|context|it|before_each|after_each|skip)[ (]/ { stop("unknown block: " $0) }
+        /(expect|assert_true|assert_false)\(/ {
+            line = $0
+            at = match(line, /(expect|assert_true|assert_false)\(/)
+            while (!closing(substr(line, at), RLENGTH) || line ~ /[,(\[]$/) { if ((getline more) <= 0) stop("open assertion"); sub(/\r$/, "", more); sub(/^ +/, " ", more); line = line more }
+            word = substr(line, at); sub(/\(.*/, "", word)
+            line = convert(line, word)
+            if (line ~ /(expect|assert_true|assert_false)\(/) stop("two assertions in one line")
+            print line; next
+        }
+        { print }
+        END { if (bad) exit 2; print ""; print "pub fn " run "():"; for (i = 1; i <= blocks; i++) print "    describe_" i "()"; if (!blocks) print "    0" }
+    ' "$spec" > "src/$out/$name.spl"
+    n=$(grep -cE '^    it "' "$spec") || { echo "ERROR: no examples in $spec" >&2; exit 2; }
+    total=$((total + n))
+    uses="$uses
+use $out.$name.{run_$name}"
+    calls="$calls
+    print \"$spec\"
+    run_$name()"
+done
+cat > "src/$out/main.spl" <<SPL
+use $out.harness.{native_verdict}$uses
+
+fn main() -> i64:$calls
+    native_verdict($total)
+SPL
+echo "src/$out/main.spl: $# specs, $total examples"

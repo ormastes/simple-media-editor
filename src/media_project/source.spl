@@ -1,0 +1,77 @@
+# Reads imported files with the SDK's PNG and WAV decoders.
+
+use std.common.image.png_decode.{PngImage, decode_png_to_argb}
+use std.common.audio.wav_decode.{WavAudio, decode_wav}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_regular_no_follow_bounded_bytes}
+use media_project.model.{Asset, Project, sound_frames}
+use media_project.store.{folder_of}
+
+val MAX_FILE_BYTES = 268435456
+
+fn absolute(path: text) -> bool:
+    path.starts_with("/") or path.starts_with("\\") or (path.len() > 1 and path[1..2] == ":")
+
+pub fn asset_location(project_path: text, asset_path: text) -> text:
+    if absolute(asset_path): asset_path else: folder_of(project_path) + asset_path
+
+pub fn read_bytes(path: text) -> Result<[u8], text>:
+    if not file_exists(path): return Err("{path}: no such file")
+    file_read_regular_no_follow_bounded_bytes(path, MAX_FILE_BYTES)
+
+fn has(bytes: [u8], at: i64, mark: [u8]) -> bool:
+    if bytes.len() < at + mark.len(): return false
+    for i in 0..mark.len():
+        if bytes[at + i] != mark[i]: return false
+    true
+
+# The type comes from the content, not from the file name.
+pub fn file_type(bytes: [u8]) -> text:
+    if has(bytes, 0, [137u8, 80u8, 78u8, 71u8]): return "PNG"
+    if has(bytes, 0, "RIFF".bytes()) and has(bytes, 8, "WAVE".bytes()): return "WAV"
+    if has(bytes, 0, "RIFF".bytes()) and has(bytes, 8, "AVI ".bytes()): return "AVI"
+    if has(bytes, 4, "ftyp".bytes()): return "MP4 or MOV"
+    if has(bytes, 0, [255u8, 216u8, 255u8]): return "JPEG"
+    if has(bytes, 0, "GIF8".bytes()): return "GIF"
+    if has(bytes, 0, "OggS".bytes()): return "Ogg"
+    if has(bytes, 0, "fLaC".bytes()): return "FLAC"
+    if has(bytes, 0, "ID3".bytes()): return "MP3"
+    if has(bytes, 0, [26u8, 69u8, 223u8, 163u8]): return "Matroska or WebM"
+    "this file type"
+
+pub fn read_picture(path: text, bytes: [u8], width: i64, height: i64) -> Result<PngImage, text>:
+    val image = match decode_png_to_argb(bytes):
+        case Ok(i): i
+        case Err(e): return Err("{path}: {e}")
+    if image.width.to_i64() != width or image.height.to_i64() != height:
+        return Err("{path}: the picture is {image.width}x{image.height}, the project is {width}x{height}. Pictures are not scaled")
+    Ok(image)
+
+pub fn read_sound(path: text, bytes: [u8], sample_rate: i64, channels: i64) -> Result<WavAudio, text>:
+    val sound = match decode_wav(bytes):
+        case Ok(s): s
+        case Err(e): return Err("{path}: {e}")
+    if sound.sample_rate != sample_rate or sound.channels != channels:
+        return Err("{path}: the sound has {sound.sample_rate} Hz and {sound.channels} channels, the project has {sample_rate} Hz and {channels}. Sound is not converted")
+    if sound.samples.len() == 0 or sound.samples.len() % channels != 0: return Err("{path}: the sound is empty or ends inside a sample")
+    Ok(sound)
+
+pub fn read_asset(project_path: text, p: Project, id: text, asset_path: text) -> Result<Asset, text>:
+    val path = asset_location(project_path, asset_path)
+    val bytes = read_bytes(path)?
+    val kind = file_type(bytes)
+    if kind == "PNG":
+        read_picture(path, bytes, p.width, p.height)?
+        return Ok(Asset(id: id, kind: "picture", path: asset_path, sha256: sha256_u8_hex(bytes), frames: 0))
+    if kind == "WAV":
+        val sound = read_sound(path, bytes, p.sample_rate, p.channels)?
+        val frames = sound_frames(sound.samples.len() / p.channels, p.timeline.fps_num, p.timeline.fps_den, p.sample_rate)
+        return Ok(Asset(id: id, kind: "sound", path: asset_path, sha256: sha256_u8_hex(bytes), frames: frames))
+    Err("{path}: {kind} is not supported. Import reads PNG pictures and WAV sound (16-bit PCM or 32-bit float)")
+
+# The bytes of an imported file, refused when they are not those imported.
+pub fn read_unchanged(project_path: text, asset: Asset) -> Result<[u8], text>:
+    val path = asset_location(project_path, asset.path)
+    val bytes = read_bytes(path)?
+    if sha256_u8_hex(bytes) != asset.sha256: return Err("{path} changed since it was imported")
+    Ok(bytes)

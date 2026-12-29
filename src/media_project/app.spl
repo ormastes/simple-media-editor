@@ -1,0 +1,67 @@
+# The commands of the program. Each one opens the project, does one thing and,
+# for an edit, saves the next revision.
+
+use std.common.media.timeline.{clip_end}
+use media_project.model.{Project, new_project, with_asset, add_clip, trim_in, trim_out}
+use media_project.store.{load_project, save_project}
+use media_project.source.{read_asset}
+use media_project.export.{export_project}
+
+pub fn usage() -> text:
+    """usage:
+  new <project> <frames per second, 24 or 30000/1001> <WIDTHxHEIGHT> <sample rate> <channels>
+  import <project> <name> <file.png or file.wav, relative to the project's folder>
+  add <project> <clip> <name> <start frame> [<length in frames>]
+  trim-in <project> <clip> <first source frame>
+  trim-out <project> <clip> <source frame to stop before>
+  show <project>
+  export <project> <new folder>"""
+
+fn whole_number(raw: text) -> Result<i64, text>:
+    var ok = raw.len() > 0 and raw.len() < 16
+    for c in raw.chars():
+        if not "0123456789".contains(c.to_text()): ok = false
+    if not ok: return Err("{raw} is not a whole number")
+    Ok(raw.to_i64())
+
+fn create(args: [text]) -> Result<text, text>:
+    val rate = args[2].split("/")
+    val size = args[3].split("x")
+    if rate.len() > 2: return Err("{args[2]} is not a frame rate")
+    if size.len() != 2: return Err("{args[3]} is not WIDTHxHEIGHT")
+    var den = 1
+    if rate.len() == 2: den = whole_number(rate[1])?
+    val p = new_project(whole_number(rate[0])?, den, whole_number(size[0])?, whole_number(size[1])?, whole_number(args[4])?, whole_number(args[5])?)?
+    save_project(args[1], p, 0)?
+    Ok("{args[1]}: revision 1")
+
+fn edited(args: [text], p: Project) -> Result<Project, text>:
+    if args[0] == "import": return with_asset(p, read_asset(args[1], p, args[2], args[3])?)
+    if args[0] == "trim-in": return trim_in(p, args[2], whole_number(args[3])?)
+    if args[0] == "trim-out": return trim_out(p, args[2], whole_number(args[3])?)
+    var length = 0
+    if args.len() == 6:
+        length = whole_number(args[5])?
+        if length == 0: return Err("a clip needs at least one frame")
+    add_clip(p, args[2], args[3], whole_number(args[4])?, length)
+
+fn describe_project(path: text, p: Project) -> text:
+    var out = "{path}: revision {p.revision}, {p.timeline.fps_num}/{p.timeline.fps_den} frames per second, {p.width}x{p.height}, {p.sample_rate} Hz, {p.channels} channels"
+    for a in p.assets: out = out + "\nfile {a.id}: {a.kind} {a.path}"
+    for t in p.timeline.tracks:
+        for c in t.clips: out = out + "\n{t.name} {c.id}: {c.source} frames {c.source_in} to {c.source_out}, plays {c.start} to {clip_end(c)}"
+    out
+
+pub fn run_command(args: [text]) -> Result<text, text>:
+    val name = if args.len() > 0: args[0] else: ""
+    val count = args.len()
+    if name == "new" and count == 6: return create(args)
+    if name == "show" and count == 2: return Ok(describe_project(args[1], load_project(args[1])?))
+    if name == "export" and count == 3: return export_project(args[1], load_project(args[1])?, args[2])
+    val trims = (name == "trim-in" or name == "trim-out") and count == 4
+    if (name == "import" and count == 4) or trims or (name == "add" and (count == 5 or count == 6)):
+        val p = load_project(args[1])?
+        val next = edited(args, p)?
+        save_project(args[1], next, p.revision)?
+        return Ok("{args[1]}: revision {next.revision}")
+    Err(usage())
